@@ -3,7 +3,7 @@
 Keyboard dictation starts an app-owned microphone session when persistence is
 enabled (the default). The first activation opens Muesli; the user returns to the
 host app manually. Subsequent dictations use the running microphone without
-switching apps. Automatic app return is outside this change.
+switching apps. Automatic app return is outside this change, except for the opt-in spike below.
 
 ## Controls and preference
 
@@ -287,3 +287,16 @@ Every update replaces the whole marked range (no diffing); the cursor goes at th
   and is withheld if not.
 - Voice edits (Quill) are not typed live.
 - Autocorrect never sees the words: it only judges a word typed key by key.
+
+## Return to the previous app (spike, default off)
+
+Settings > "Return to the previous app after starting". When on, and the keyboard could identify the host app,
+the launch URL carries `host=<bundle id>`. After the recording session is confirmed started
+(`startRecording` completion `.started`), the app looks the id up in `HostAppReturn.table` and calls
+`UIApplication.open` on that app's URL scheme. Unknown or malformed host, setting off, a URL without `host`, or a
+refused open all do nothing, which is the previous behaviour. Starting the recording never waits on it.
+
+The host id comes from private state of the input view controller (`HostAppDiscovery`), which is an App Store
+review risk (guideline 2.5.1). Each probe is logged as `host_probe` in the keyboard diagnostics. Table entries are
+marked `verified: false` until opened on a device. Safari has no scheme that opens it without navigating, so it is
+not in the table.
