@@ -31,6 +31,11 @@ struct OnboardingView: View {
         forKey: MuesliPreferences.meetingSummariesEnabledKey
     ) == nil ? true : UserDefaults.standard.bool(forKey: MuesliPreferences.meetingSummariesEnabledKey)
     @State private var summaryBackend = MuesliPreferences.meetingSummaryBackend
+    @State private var openRouterAPIKey = MeetingSummaryClient.storedOpenRouterAPIKey()
+    @State private var anthropicAPIKey = MeetingSummaryClient.storedAnthropicAPIKey()
+    @State private var customLLMAPIKey = MeetingSummaryClient.storedCustomLLMAPIKey()
+    @AppStorage(MuesliPreferences.customLLMBaseURLKey) private var customLLMBaseURL = ""
+    @AppStorage(MuesliPreferences.customLLMModelKey) private var customLLMModel = ""
     @State private var chatGPTSignedIn = ChatGPTAuthManager.shared.isAuthenticated
     @State private var summaryStatusText: String?
     @State private var isChatGPTSignInPresented = false
@@ -840,7 +845,7 @@ struct OnboardingView: View {
                 Text("Meeting Summaries")
                     .font(MuesliTheme.title1())
                     .foregroundStyle(MuesliTheme.textPrimary)
-                Text("Choose a provider for meeting summaries. Transcription stays on your \(DeviceKind.name); summaries send the transcript to your selected provider.")
+                Text("Connect ChatGPT, OpenAI, Anthropic, OpenRouter or your own server now so meeting recordings can become structured notes after local transcription and diarization. Summaries send meeting text off this \(DeviceKind.name), to the provider you pick.")
                     .font(MuesliTheme.body())
                     .foregroundStyle(MuesliTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -870,11 +875,24 @@ struct OnboardingView: View {
                     .pickerStyle(.menu)
                     .disabled(!meetingSummariesEnabled)
 
-                    if summaryBackend == .chatGPT {
+                    if let note = summaryBackend.cloudDestinationNote {
+                        Text(note)
+                            .font(MuesliTheme.caption())
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    switch summaryBackend {
+                    case .chatGPT:
                         chatGPTSummarySetup
-                    } else {
-                        SummaryAPISettingsView(backend: summaryBackend)
-                            .id(summaryBackend)
+                    case .customLLM:
+                        customLLMSummarySetup
+                    case .openRouter:
+                        openRouterSummarySetup
+                    case .anthropic:
+                        anthropicSummarySetup
+                    case .openAI:
+                        SummaryAPISettingsView(backend: .openAI)
                             .disabled(!meetingSummariesEnabled)
                     }
 
@@ -944,6 +962,108 @@ struct OnboardingView: View {
                 fallbackSelection: MeetingSummaryBackend.defaultChatGPTModel
             )
             .disabled(!meetingSummariesEnabled)
+        }
+    }
+
+    private var openRouterSummarySetup: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text("OpenRouter supports several hosted model providers through one API key.")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SettingsTextFieldRow(
+                icon: "key",
+                title: "OpenRouter API Key",
+                placeholder: "sk-or-...",
+                text: $openRouterAPIKey,
+                isSecure: true
+            )
+            .disabled(!meetingSummariesEnabled)
+
+            SettingsModelPickerRow(
+                icon: "cpu",
+                title: "OpenRouter Model",
+                selection: Binding(
+                    get: { MuesliPreferences.openRouterModel },
+                    set: { UserDefaults.standard.set($0, forKey: MuesliPreferences.openRouterModelKey) }
+                ),
+                presets: SummaryModelPreset.openRouterModels
+            )
+            .disabled(!meetingSummariesEnabled)
+        }
+        .onChange(of: openRouterAPIKey) { _, apiKey in
+            saveOpenRouterAPIKey(apiKey)
+        }
+    }
+
+    private var anthropicSummarySetup: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text("Uses your own Anthropic API key. Quill uses the same provider.")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SettingsTextFieldRow(
+                icon: "key",
+                title: "Anthropic API Key",
+                placeholder: "sk-ant-...",
+                text: $anthropicAPIKey,
+                isSecure: true
+            )
+            .disabled(!meetingSummariesEnabled)
+
+            SettingsModelPickerRow(
+                icon: "cpu",
+                title: "Anthropic Model",
+                selection: Binding(
+                    get: { MuesliPreferences.anthropicModel },
+                    set: { UserDefaults.standard.set($0, forKey: MuesliPreferences.anthropicModelKey) }
+                ),
+                presets: SummaryModelPreset.anthropicModels
+            )
+            .disabled(!meetingSummariesEnabled)
+        }
+        .onChange(of: anthropicAPIKey) { _, apiKey in
+            saveAnthropicAPIKey(apiKey)
+        }
+    }
+
+    private var customLLMSummarySetup: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text("Any OpenAI-compatible server, for example your own over Tailscale. Notes, titles and Quill rewrites are sent only to this address.")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SettingsTextFieldRow(
+                icon: "link",
+                title: "Server URL",
+                placeholder: "https://host.example.ts.net/v1",
+                text: $customLLMBaseURL
+            )
+            .keyboardType(.URL)
+            .disabled(!meetingSummariesEnabled)
+
+            SettingsTextFieldRow(
+                icon: "cpu",
+                title: "Model",
+                placeholder: "model name on the server",
+                text: $customLLMModel
+            )
+            .disabled(!meetingSummariesEnabled)
+
+            SettingsTextFieldRow(
+                icon: "key",
+                title: "API Key (optional)",
+                placeholder: "Bearer token",
+                text: $customLLMAPIKey,
+                isSecure: true
+            )
+            .disabled(!meetingSummariesEnabled)
+        }
+        .onChange(of: customLLMAPIKey) { _, apiKey in
+            saveCustomLLMAPIKey(apiKey)
         }
     }
 
@@ -1194,6 +1314,9 @@ struct OnboardingView: View {
     }
 
     private func refreshSummaryStatus() {
+        openRouterAPIKey = MeetingSummaryClient.storedOpenRouterAPIKey()
+        anthropicAPIKey = MeetingSummaryClient.storedAnthropicAPIKey()
+        customLLMAPIKey = MeetingSummaryClient.storedCustomLLMAPIKey()
         chatGPTSignedIn = ChatGPTAuthManager.shared.isAuthenticated
     }
 
@@ -1256,12 +1379,51 @@ struct OnboardingView: View {
     private func saveSummaryConfiguration() {
         UserDefaults.standard.set(meetingSummariesEnabled, forKey: MuesliPreferences.meetingSummariesEnabledKey)
         UserDefaults.standard.set(summaryBackend.rawValue, forKey: MuesliPreferences.meetingSummaryBackendKey)
+        if summaryBackend == .openRouter {
+            saveOpenRouterAPIKey(openRouterAPIKey)
+        }
+        if summaryBackend == .customLLM {
+            saveCustomLLMAPIKey(customLLMAPIKey)
+        }
         AppTelemetry.signal("onboarding_summary_configured", parameters: [
             "enabled": meetingSummariesEnabled ? "true" : "false",
             "backend": summaryBackend.rawValue,
             "chatgpt_signed_in": chatGPTSignedIn ? "true" : "false",
             "openrouter_key_present": MeetingSummaryClient.storedOpenRouterAPIKey().isEmpty ? "false" : "true"
         ])
+    }
+
+    private func saveCustomLLMAPIKey(_ apiKey: String) {
+        do {
+            try MeetingSummaryClient.saveCustomLLMAPIKey(apiKey)
+            summaryStatusText = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Custom server key cleared."
+                : "Custom server key saved in Keychain."
+        } catch {
+            summaryStatusText = error.localizedDescription
+        }
+    }
+
+    private func saveAnthropicAPIKey(_ apiKey: String) {
+        do {
+            try MeetingSummaryClient.saveAnthropicAPIKey(apiKey)
+            summaryStatusText = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Anthropic key cleared."
+                : "Anthropic key saved in Keychain."
+        } catch {
+            summaryStatusText = error.localizedDescription
+        }
+    }
+
+    private func saveOpenRouterAPIKey(_ apiKey: String) {
+        do {
+            try MeetingSummaryClient.saveOpenRouterAPIKey(apiKey)
+            summaryStatusText = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "OpenRouter key cleared."
+                : "OpenRouter key saved in Keychain."
+        } catch {
+            summaryStatusText = error.localizedDescription
+        }
     }
 
     private func toggleChatGPTSignIn() {
@@ -1422,7 +1584,7 @@ struct KeyboardSetupVerificationView: View {
                     Text("Verify the keyboard")
                         .font(MuesliTheme.headline())
                         .foregroundStyle(MuesliTheme.textPrimary)
-                    Text("Enable Muesli in Settings, then try it here.")
+                    Text("Add Muesli Keyboard in Settings and turn on Full Access. The keyboard can't dictate without it: iOS only lets a keyboard reach its app when Full Access is on. The keyboard itself never goes online. Quill, when you use it, sends the text you're fixing (your selection, or the paragraph before the cursor) to the AI provider you choose in Settings (your own server, OpenRouter, ChatGPT, OpenAI or Anthropic). Then return, select Muesli with the globe key, and tap its Verify button below.")
                         .font(MuesliTheme.caption())
                         .foregroundStyle(MuesliTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)

@@ -15,7 +15,7 @@ enum DictationCommandAction: String, Codable, Sendable, Equatable {
     case cancel
 }
 
-enum KeyboardHandoffPhase: String, Codable, Sendable, Equatable {
+enum KeyboardHandoffPhase: String, Codable, Sendable, Equatable, CaseIterable {
     case idle
     case startRequested
     case startAcknowledged
@@ -31,6 +31,11 @@ enum KeyboardHandoffPhase: String, Codable, Sendable, Equatable {
     case recoveryRequested
     case failed
     case cancelled
+
+    /// The same phase in the package that decides who owns a request (`RequestOwnershipPolicy`).
+    var kind: HandoffPhaseKind {
+        HandoffPhaseKind(rawValue: rawValue) ?? .idle
+    }
 
     var dictationPhase: DictationPhase {
         switch self {
@@ -174,15 +179,19 @@ struct DictationRequest: Codable, Sendable, Equatable, Identifiable {
     let id: UUID
     let createdAt: Date
     let sourceBundleIdentifier: String?
+    /// Set when the keyboard asked for a voice rewrite: the spoken words are an instruction for this text.
+    let rewrite: RewriteContext?
 
     init(
         id: UUID = UUID(),
         createdAt: Date = .now,
-        sourceBundleIdentifier: String? = nil
+        sourceBundleIdentifier: String? = nil,
+        rewrite: RewriteContext? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
         self.sourceBundleIdentifier = sourceBundleIdentifier
+        self.rewrite = rewrite
     }
 }
 
@@ -210,6 +219,12 @@ struct KeyboardHandoffState: Codable, Sendable, Equatable {
     let recoveryAction: DictationCommandAction?
     let createdAt: Date
     let updatedAt: Date
+    /// The boot (one app process launch) that is working on this request. The app's store stamps it on every write
+    /// it makes; the keyboard's carries the stored one forward. Nil on a request no app has adopted yet, and on a
+    /// row written before owners existed. A request whose owner is not the live boot is abandoned.
+    let ownerBootID: UUID?
+    /// Why a request ended without a result when nobody was there to end it (`AbandonReason`).
+    let endReason: String?
 
     init(
         requestID: UUID?,
@@ -218,7 +233,9 @@ struct KeyboardHandoffState: Codable, Sendable, Equatable {
         recoveryAttemptCount: Int = 0,
         recoveryAction: DictationCommandAction? = nil,
         createdAt: Date = .now,
-        updatedAt: Date = .now
+        updatedAt: Date = .now,
+        ownerBootID: UUID? = nil,
+        endReason: String? = nil
     ) {
         self.requestID = requestID
         self.phase = phase
@@ -227,6 +244,8 @@ struct KeyboardHandoffState: Codable, Sendable, Equatable {
         self.recoveryAction = recoveryAction
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.ownerBootID = ownerBootID
+        self.endReason = endReason
     }
 
     /// Stop retains capture ownership: finish startup, then consume the pending
@@ -275,7 +294,8 @@ struct KeyboardHandoffState: Codable, Sendable, Equatable {
         message: String? = nil,
         recoveryAttemptCount: Int? = nil,
         recoveryAction: DictationCommandAction? = nil,
-        updatedAt: Date = .now
+        updatedAt: Date = .now,
+        endReason: String? = nil
     ) -> KeyboardHandoffState {
         KeyboardHandoffState(
             requestID: requestID,
@@ -284,7 +304,24 @@ struct KeyboardHandoffState: Codable, Sendable, Equatable {
             recoveryAttemptCount: recoveryAttemptCount ?? self.recoveryAttemptCount,
             recoveryAction: recoveryAction ?? self.recoveryAction,
             createdAt: createdAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            ownerBootID: ownerBootID,
+            endReason: endReason
+        )
+    }
+
+    /// The same state under another owner.
+    func owned(by bootID: UUID?) -> KeyboardHandoffState {
+        KeyboardHandoffState(
+            requestID: requestID,
+            phase: phase,
+            message: message,
+            recoveryAttemptCount: recoveryAttemptCount,
+            recoveryAction: recoveryAction,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            ownerBootID: bootID,
+            endReason: endReason
         )
     }
 
@@ -398,6 +435,8 @@ struct DictationResult: Codable, Sendable, Equatable, Identifiable {
     let createdAt: Date
     let engineIdentifier: String
     let source: String?
+    /// Set when `text` replaces this text in the field instead of being inserted at the cursor.
+    let rewrite: RewriteContext?
 
     init(
         id: UUID = UUID(),
@@ -406,7 +445,8 @@ struct DictationResult: Codable, Sendable, Equatable, Identifiable {
         text: String,
         createdAt: Date = .now,
         engineIdentifier: String,
-        source: String? = nil
+        source: String? = nil,
+        rewrite: RewriteContext? = nil
     ) {
         self.id = id
         self.requestID = requestID
@@ -415,6 +455,7 @@ struct DictationResult: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
         self.engineIdentifier = engineIdentifier
         self.source = source
+        self.rewrite = rewrite
     }
 
     var syncOrigin: SyncOrigin {
@@ -802,17 +843,22 @@ struct KeyboardExtensionStatus: Codable, Sendable, Equatable {
     let lastSeenAt: Date
     let hasOpenAccess: Bool
     let isVisible: Bool
+    /// iOS's own dictation is on (Settings > General > Keyboard). Only the keyboard can read it without declaring
+    /// the active-keyboards API in the app; nil until the keyboard has run once.
+    let systemDictationEnabled: Bool?
 
-    init(lastSeenAt: Date, hasOpenAccess: Bool, isVisible: Bool = true) {
+    init(lastSeenAt: Date, hasOpenAccess: Bool, isVisible: Bool = true, systemDictationEnabled: Bool? = nil) {
         self.lastSeenAt = lastSeenAt
         self.hasOpenAccess = hasOpenAccess
         self.isVisible = isVisible
+        self.systemDictationEnabled = systemDictationEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case lastSeenAt
         case hasOpenAccess
         case isVisible
+        case systemDictationEnabled
     }
 
     init(from decoder: any Decoder) throws {
@@ -822,6 +868,7 @@ struct KeyboardExtensionStatus: Codable, Sendable, Equatable {
         // Status records written before Action Button support only represented
         // a successful keyboard launch, so preserve that historical meaning.
         isVisible = try container.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        systemDictationEnabled = try container.decodeIfPresent(Bool.self, forKey: .systemDictationEnabled)
     }
 }
 
@@ -833,6 +880,10 @@ struct KeyboardRuntimeStatus: Codable, Sendable, Equatable {
     let supportsBackgroundStart: Bool
     let canAcceptStartCommand: Bool
     let inputLevel: Double
+    /// The app has a Custom LLM configured, so the keyboard may offer voice rewrite.
+    let rewriteAvailable: Bool
+    /// Remote processing is on and a Custom LLM endpoint is set, so the keyboard can say when Full Access blocks it.
+    let remoteProcessingEnabled: Bool
     let updatedAt: Date
 
     init(
@@ -843,6 +894,8 @@ struct KeyboardRuntimeStatus: Codable, Sendable, Equatable {
         supportsBackgroundStart: Bool = false,
         canAcceptStartCommand: Bool? = nil,
         inputLevel: Double = 0,
+        rewriteAvailable: Bool = false,
+        remoteProcessingEnabled: Bool = false,
         updatedAt: Date = .now
     ) {
         self.isActive = isActive
@@ -852,6 +905,8 @@ struct KeyboardRuntimeStatus: Codable, Sendable, Equatable {
         self.supportsBackgroundStart = supportsBackgroundStart
         self.canAcceptStartCommand = canAcceptStartCommand ?? (isActive && supportsBackgroundStart)
         self.inputLevel = min(max(inputLevel, 0), 1)
+        self.rewriteAvailable = rewriteAvailable
+        self.remoteProcessingEnabled = remoteProcessingEnabled
         self.updatedAt = updatedAt
     }
 
@@ -863,6 +918,8 @@ struct KeyboardRuntimeStatus: Codable, Sendable, Equatable {
         case supportsBackgroundStart
         case canAcceptStartCommand
         case inputLevel
+        case rewriteAvailable
+        case remoteProcessingEnabled
         case updatedAt
     }
 
@@ -875,6 +932,8 @@ struct KeyboardRuntimeStatus: Codable, Sendable, Equatable {
         supportsBackgroundStart = try container.decodeIfPresent(Bool.self, forKey: .supportsBackgroundStart) ?? false
         canAcceptStartCommand = try container.decodeIfPresent(Bool.self, forKey: .canAcceptStartCommand) ?? (isActive && supportsBackgroundStart)
         inputLevel = try container.decodeIfPresent(Double.self, forKey: .inputLevel) ?? 0
+        rewriteAvailable = try container.decodeIfPresent(Bool.self, forKey: .rewriteAvailable) ?? false
+        remoteProcessingEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteProcessingEnabled) ?? false
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 }

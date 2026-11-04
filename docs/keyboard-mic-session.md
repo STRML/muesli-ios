@@ -30,6 +30,13 @@ Idle audio callbacks refresh background-start readiness. The audio tap is create
 in a nonisolated context so the audio thread does not inherit main-actor isolation.
 Permission completion checks ownership before starting cancelled audio work.
 
+## Truthful state after an update, a kill or a crash
+
+Every request the app works on carries the boot id of the app process, the app publishes a heartbeat and a readiness
+record, and the keyboard shows listening, writing or ready only when a live owner confirms it. A request whose owner
+is gone is shown as idle and ended once, atomically. The first load after an update has a Preparing screen and a
+prompt to go back. See `docs/keyboard-readiness.md`.
+
 ## Shared handoff rules
 
 Both processes apply `KeyboardHandoffState.accepts` inside a SQLite transaction.
@@ -162,108 +169,121 @@ Failed recorder startup discards only that attempt's audio files. The session
 checkpoint manifest must survive retries so Stop can finalize the successful
 attempt. Full recording cancellation still removes the checkpoint directory.
 
-## In-keyboard dictation
+## Two-pass dictation
 
-The keyboard records and transcribes itself, without opening Muesli, whenever
-it has Full Access, Muesli has microphone permission, its hidden capture page
-is ready, and it can transcribe: either a usable keyboard model or on-device
-Apple Speech (Speech Recognition allowed, locale supported). Otherwise Record
-opens Muesli. There is no setting to
-turn it off. The keyboard cannot prompt for permissions, so the app asks for
-Speech Recognition once, when it is in the foreground and not recording. Apple
-Speech gives live words and the fallback.
+When the streaming model produces partials, the keyboard shows them in a one-line
+preview in the status line under the controls: gray, truncated from the left so the
+newest words stay visible, with the recording dot and elapsed time. With "Type live
+into the field" on (the default) the same words are also typed into the host field as
+marked text; see "Live typing" below. With it off, or in a host that cannot show marked
+text, the preview is never written to the host field.
 
-Capture technique adapted from
-[stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation)
-([MIT license](../MuesliKeyboard/ios-keyboard-dictation-LICENSE.txt)). `AVAudioEngine` input inside a keyboard process tends to be invalidated
-by the host app, so `WebAudioCapture` runs `getUserMedia` in a hidden 1 pt
-`WKWebView` that stays in the keyboard's window. WebKit captures in its own
-processes and posts 16 kHz mono Int16 PCM back via a script message handler. A
-1 s native heartbeat runs during startup and recording. If the keyboard stops
-pinging for 3 s, the page releases the microphone. If startup takes more than
-5 s, the keyboard ends the attempt and offers the Muesli handoff on the next
-tap. The keyboard ignores messages from previous capture attempts.
+On release the full-clip pass always runs (`runKeyboardTranscriptionJob`: on-device
+beside the remote endpoint inside its budget), and only its text is inserted, once:
+it replaces the live words, or goes in at the cursor when nothing was typed live.
+The preview dims with a shimmer meanwhile and clears when the result lands.
+`FinalTextPolicy` falls back to the streaming text when that pass fails, times out
+or comes back empty. When both are empty nothing is inserted. Cancellation never
+falls back. A long voice note keeps its streaming text without a second pass, and
+notepad bursts keep their own path.
 
-### Transcription
+Partials come from Parakeet Realtime EOU 120M (`LivePreviewEnginePolicy`):
 
-The keyboard transcribes with the user's selected Parakeet model when it can,
-and otherwise with Apple Speech (`SFSpeechRecognizer`,
-`requiresOnDeviceRecognition`). Audio never leaves the iPhone either way.
+- When it is the selected model, the one engine streams and runs the final pass.
+- Otherwise a dedicated preview engine streams beside the selected model for keyboard
+  dictations, fed from the persistent mic segment (`KeyboardSessionKeeper`) or the
+  checkpointing recorder. Action Button, in-app dictation and notepad bursts do not load it.
+- It runs only when the EOU model is downloaded. Settings offers
+  "Download live preview model (224 MB)" under the model picker while it is missing,
+  and waits while another model downloads (the download service runs one at a time).
+- It loads on the first dictation that uses it, and the streaming session starts inside
+  the buffer task, so loading never delays recording. A memory warning unloads it when
+  idle, or after the dictation it is streaming (`LivePreviewResidency`). Selecting EOU as
+  the model, or removing EOU, releases the dedicated copy.
+- Its text is only ever the preview and the short-dictation fallback. A long voice note
+  streamed by it still gets the selected model's pass, as before.
 
-- **Sharing models.** The keyboard cannot read the app's private model
-  folder. `KeyboardSpeechModelSync` clones every downloaded model the keyboard
-  can run (Parakeet TDT-CTC 110M, V3, Redux, Phonon 2.5, Parakeet Unified,
-  Nemotron 3.5, Parakeet Realtime, Whisper) into the App Group under `KeyboardModels/`.
-  Whisper models are shared too (WhisperKit), with their tokenizer copied
-  into the same folder, so the keyboard never downloads anything. It lists them
-  in `keyboard-models.json`. APFS clones use no extra disk. A model is listed
-  only after its copy is complete. The sync runs at launch, in the foreground
-  and when downloads change.
-- **Only runnable models are offered.** A model whose load fails or ends the
-  keyboard is recorded as unsupported for that download. The keyboard's model
-  menu then lists only models it can run itself, plus Apple Speech. If the
-  app's selection can't run in the keyboard, the chip reads "Apple Speech".
-  Without Full Access the keyboard hands off to Muesli, and every model is
-  offered.
-- **Choosing the model.** The keyboard loads the model selected in the
-  keyboard model catalog. A pick in the keyboard's model menu switches at once
-  and loads the new model. The app adopts it the next time it runs, waiting
-  if it is busy recording.
-- **Memory.** On each appearance the keyboard records its memory limit
-  (`phys_footprint + os_proc_available_memory`). `KeyboardParakeetEngine` loads
-  the model only if that limit is at least 131 MB and 60 MB are free. It runs on
-  the CPU and Neural Engine, never the GPU, and Redux's encoder on the CPU only,
-  as in the app. A memory warning unloads it. A load that never finished
-  (iOS ended the keyboard) is not retried for that download, so the keyboard
-  cannot crash on every open.
-- **Compile and load.** Core ML caches compiled models per process, so the app
-  cannot compile for the keyboard. The keyboard starts loading when it appears.
-  Recording never waits. On Stop, the transcript waits for a load still in
-  progress (60 s limit) and the keyboard shows "Preparing <model>…". That wait
-  is the one-time compile after install or an app update; later loads come
-  from the cache. The wait has a real deadline (`TaskDeadline`), so a stuck
-  load falls back to Apple Speech. Past 180 s the keyboard model stops
-  buffering, to keep the sample buffer small. If Apple Speech is running, its
-  transcript is used. Otherwise the recording stops at 180 s and the model
-  transcribes it, as if Stop were tapped. A deliberate unload (memory warning,
-  model switch) clears the loading marker, so the crash guard only blocks loads
-  cut short by the keyboard being ended. Markers are kept per model, so loading
-  another model never erases one. If Apple Speech ends during a model
-  recording, it stops counting as a fallback. If the model fails or hears
-  nothing, the keyboard waits for Apple Speech's final result. Dismissing the
-  keyboard while the model holds the only audio stops the mic but lets the
-  model finish, and saves the text to history.
-- **Apple Speech.** It streams partials while recording. Its final text is used
-  when Parakeet is unavailable, fails or hears nothing. On-device Speech ends
-  an utterance after a pause and starts the next result from empty, so
-  `InKeyboardTranscriptAccumulator` joins the utterances into one transcript.
+## Keyboard layout and the Dictate page during a dictation
 
-The keyboard shows the waveform while recording. Settings → Keyboard → **Show live
-transcript** (`muesli.keyboard.inKeyboardDictation.liveTranscript`, off by
-default) shows the partial transcript instead. Only the final text is inserted,
-after the mirrored filler-word and custom-dictionary settings are applied.
-History records the engine that wrote it (for example `parakeet-redux-keyboard`
-or `apple-speech-keyboard`). In-keyboard results are never queued for automatic
-delivery. The app refreshes that history when a new result arrives and when it
-returns to the foreground. Which engine wrote a dictation is an implementation
-detail and is not shown in Settings.
+Settings, Keyboard has a "Keyboard layout" row: **Full** (default) or **Minimal**. It is stored as
+`muesli.keyboard.layout` and published in `KeyboardTypingSettings.layout` through the shared store,
+like Autocorrect and live typing.
 
-Routing on Record:
+- **Full**: the Type page (QWERTY, suggestion strip, autocorrect, Record and Fix) and the Dictate page,
+  which a 3 s hold on the Record key opens. The last page chosen is remembered.
+- **Minimal**: the Dictate page only. No Type page, no hold, no suggestion strip, no ABC key, and the
+  remembered page is neither read nor written, so switching back to Full finds it as it was.
+- Both keep the 262 pt shared height. Setup verification forces the Dictate page in both layouts.
+- The keyboard reads the layout once per appearance (`viewWillAppear`, before the launch snapshot), so a
+  change in Settings shows the next time the keyboard opens. The `typingSettingsChanged` event still
+  updates autocorrect and live typing at once, but never the layout.
+- Without Full Access the shared store is unreachable, the read fails, and the keyboard is Full. The
+  same holds for a missing, unknown or wrongly typed value; a bad layout value does not cost the user
+  their autocorrect or live-typing choice.
 
-- Muesli's own mic session is running → existing runtime handoff (no app switch,
-  Muesli's local models).
-- Otherwise, in-keyboard dictation when available: Full Access, microphone
-  permission, the capture page ready, and either the keyboard model or Apple
-  Speech (permission and on-device support for the current locale).
-- Anything else → existing open-Muesli handoff. Fallback reasons are logged as
-  `inline.fallback` in the keyboard diagnostics log.
+While a dictation records or transcribes in Full, the keyboard shows the Dictate page (the view Minimal always
+shows: big pill, stop key, punctuation, globe), and the Type page returns when the dictation ends (inserted,
+failed, cancelled, copy required). `TypingSurface.resolve` decides it from the dictation phase.
 
-During in-keyboard capture the keyboard ignores the app's shared dictation
-status, so a stale app request cannot be adopted. Dismissing the keyboard
-mid-capture releases the microphone and keeps the partial transcript in history
-instead of inserting it into a field that is gone.
+- It is derived, never stored: the remembered page (`keyboard.selectedSurface`) is untouched, so the page the
+  user chose is the page they get back.
+- It starts on `recording`, not `requested`, so a start that fails never flashes the Dictate page. It stays
+  through `transcribing`, which includes the live-typing final replacement (`resultReady` is mapped to
+  transcribing).
+- A user who holds the Dictate page by choice is not moved.
+- ABC on the Dictate page (Full only) is honoured: the Type page stays for the rest of that dictation (letters
+  are there again, and a typed letter yields the live words as in PR 18) and the next dictation switches again.
+  This flag lives in memory and ends with the dictation; a keyboard recreated mid-dictation shows the Dictate page.
 
-Device checks before release: first capture after enabling, AirPods route,
-phone call interruption, dismissal mid-capture (mic indicator must clear within
-~3 s), a locale without on-device support (must fall back), and coexistence with
-an active Muesli mic session.
+While the Dictate page is up for a dictation, letters and shift do not exist, so the live-typing rows that start
+from a typed letter apply only after ABC. Its space, return, punctuation and delete keys still take the live words
+out of the field and the dictation continues strip-only (`KeyboardDictationSurfaceTypingTests`).
+
+## Live typing
+
+With "Live typing" on (Settings, Keyboard; on by default; stored as
+`muesli.keyboard.liveTyping` and read by the keyboard from `KeyboardTypingSettings.liveTyping`
+in the shared store), the streaming words appear in the host field as the user speaks,
+the way system dictation does, and the final text replaces them.
+
+API: `UITextDocumentProxy.setMarkedText(_:selectedRange:)` and `unmarkText()`
+(`UIInputViewController.h`, iOS 13.0; "Setting marked text either replaces the existing
+marked text or, if none is present, inserts it in place of the current input location").
+Every update replaces the whole marked range (no diffing); the cursor goes at the end
+(`selectedRange` counts UTF-16 units). The pure logic is `LiveTypingSession`
+(Shared/DictationPolicy); `KeyboardLiveTyper` performs it on the main actor, and
+`ProxyLiveTypingHost` is the proxy adapter.
+
+- Updates are coalesced to about six writes a second (`LiveTypingThrottle`); only the newest
+  text is written, in order, and only when it changed. Empty partials never erase the words.
+- A capability probe runs on the first words: the proxy must show them at the end of
+  `documentContextBeforeInput` (compared ignoring case, smart punctuation and non-breaking
+  spaces) with `documentContextAfterInput` unchanged, then the same words are marked again and
+  the context must not grow. The proxy is an out-of-process snapshot, so the probe waits for
+  `textDidChange` or 0.35 s. A host that fails is cleared with `setMarkedText("")` and
+  `unmarkText()` (never `deleteBackward`, which would eat the user's own text on a host that
+  ignored the marking) and the dictation falls back to strip-only with
+  `live_typing.unsupported reason=...` in the diagnostics log.
+- The final text replaces the marked range and unmarks in one step. If the final pass failed
+  the result is the streaming text, so the same path unmarks it.
+- Cancel (the X, or the app) removes the marked words. A failed dictation or a result that
+  went to the clipboard leaves them as plain text.
+- Measured on a real `UITextView` (iOS 27 simulator): `insertText` over marked text replaces
+  it and `deleteBackward` over it removes the whole range. So before any other edit (a typed
+  key, backspace, an older queued insertion, setup verification) the keyboard takes the words
+  out and the dictation continues strip-only; the final then goes in at the cursor, after
+  whatever the user typed.
+- Hiding the keyboard takes the words out too, so none dangles and a recreated keyboard that
+  replays the delivery cannot insert them a second time.
+- If the cursor moves, the selection changes, the field changes or the host edits the words
+  (seen after the fact, so they cannot be removed), the words stay as plain text and the final
+  is withheld instead of inserted next to them. The status line says so; the full text is in
+  Muesli.
+- A selection at the start of the dictation keeps live typing off for that dictation.
+- Past 1,500 characters of marked text (above anything a 60 s dictation produces), finished
+  sentences are committed as plain text so the host does not re-lay-out a huge range. The final
+  then replaces only the marked tail when it extends the committed text, and otherwise deletes
+  and retypes it when the field still ends with exactly that text (up to 3,000 characters),
+  and is withheld if not.
+- Voice edits (Quill) are not typed live.
+- Autocorrect never sees the words: it only judges a word typed key by key.

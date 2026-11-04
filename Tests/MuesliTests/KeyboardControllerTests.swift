@@ -26,7 +26,7 @@ final class KeyboardControllerTests: XCTestCase {
             .appendingPathComponent("keyboard-controller-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         bus = StubEventBus()
-        store = SharedStore(containerURL: directory, eventPoster: bus)
+        store = LiveAppFixture.store(directory: directory, bus: bus)
         controller = KeyboardController(store: store, eventBus: bus)
         insertedText = []
         controller.textInserter = { [weak self] text in self?.insertedText.append(text) }
@@ -226,6 +226,42 @@ final class KeyboardControllerTests: XCTestCase {
         KeyboardHandoffState(requestID: requestID, phase: phase)
     }
 
+    /// Replace the App Group directory with a file so every shared-store call throws.
+    private func breakSharedStore() {
+        try? FileManager.default.removeItem(at: directory)
+        try? Data().write(to: directory)
+    }
+
+    // MARK: - Shared store errors
+
+    func testStoreErrorWithFullAccessOnPointsToTheAppNotToFullAccess() {
+        breakSharedStore()
+        controller.currentFullAccess = { true }
+
+        controller.insertLatestDictation()
+        XCTAssertEqual(controller.statusText, KeyboardController.unreachableAppMessage)
+
+        controller.startDictation()
+        XCTAssertEqual(controller.statusText, KeyboardController.unreachableAppMessage)
+
+        controller.prepareInitialPresentationState()
+        XCTAssertEqual(controller.statusText, KeyboardController.unreachableAppMessage)
+    }
+
+    func testStoreErrorWithFullAccessOffStillAsksForFullAccess() {
+        breakSharedStore()
+        controller.currentFullAccess = { false }
+
+        controller.insertLatestDictation()
+        XCTAssertEqual(controller.statusText, "Enable Full Access")
+
+        controller.startDictation()
+        XCTAssertEqual(controller.statusText, "Enable Full Access")
+
+        controller.prepareInitialPresentationState()
+        XCTAssertEqual(controller.statusText, "Waiting for Full Access")
+    }
+
     // MARK: - Waveform
 
     /// iOS destroys and rebuilds the keyboard constantly -- three times inside
@@ -402,6 +438,107 @@ final class KeyboardControllerTests: XCTestCase {
         XCTAssertFalse(controller.showsActiveWaveform)
     }
 
+    // MARK: - Two-pass preview
+
+    private func streamPartials(_ partials: [String]) throws {
+        for partial in partials {
+            try store.saveKeyboardLiveTranscript(.init(requestID: requestID, text: partial, isFinal: false))
+            controller.prepareInitialPresentationState()
+        }
+    }
+
+    func testLivePartialsAreNeverInsertedAndOnlyTheFinalTextIsInsertedOnce() throws {
+        try store.claimRequest(.init(id: requestID))
+        try store.saveKeyboardRuntimeStatus(recordingStatus(level: 0.4))
+        try store.saveKeyboardHandoffState(handoff(.recordingStarted))
+        controller.prepareInitialPresentationState()
+        try streamPartials(["hello", "hello world", "hello world how are"])
+        XCTAssertEqual(controller.livePreview, .init(text: "hello world how are", phase: .listening))
+        XCTAssertNotNil(controller.recordingStartedAt)
+        XCTAssertTrue(insertedText.isEmpty, "a partial reached the host field")
+
+        try store.saveKeyboardHandoffState(handoff(.transcribingStarted))
+        controller.prepareInitialPresentationState()
+        XCTAssertEqual(controller.livePreview, .init(text: "hello world how are", phase: .finalizing))
+        XCTAssertTrue(insertedText.isEmpty)
+
+        // What deliverKeyboardTranscript writes: the final text as isFinal, then resultReady.
+        try store.saveKeyboardLiveTranscript(.init(requestID: requestID, text: "Hello world, how are you?", isFinal: true))
+        controller.prepareInitialPresentationState()
+        XCTAssertNotEqual(controller.livePreview?.text, "Hello world, how are you?", "the final text flashed as a preview")
+        try store.saveResult(.init(requestID: requestID, text: "Hello world, how are you?", engineIdentifier: "test"))
+        try store.saveKeyboardHandoffState(handoff(.resultReady))
+        controller.prepareInitialPresentationState()
+        controller.prepareInitialPresentationState()
+        XCTAssertEqual(insertedText, ["Hello world, how are you?"])
+        XCTAssertNil(controller.livePreview)
+    }
+
+    func testCancellingClearsThePreviewAndInsertsNothing() throws {
+        try store.claimRequest(.init(id: requestID))
+        try store.saveKeyboardRuntimeStatus(recordingStatus(level: 0.4))
+        try store.saveKeyboardHandoffState(handoff(.recordingStarted))
+        controller.prepareInitialPresentationState()
+        try streamPartials(["do not keep this"])
+        XCTAssertNotNil(controller.livePreview)
+        controller.cancelActiveDictation()
+        defer { controller.stopObservingSharedState() }
+        try store.clearPendingCommand()
+        try store.saveKeyboardHandoffState(handoff(.cancelled))
+        controller.prepareInitialPresentationState()
+        XCTAssertNil(controller.livePreview)
+        XCTAssertTrue(insertedText.isEmpty)
+    }
+
+    func testIOSDictationStartingEndsTheRecordingAndInsertsNothing() throws {
+        try store.claimRequest(.init(id: requestID))
+        try store.saveKeyboardRuntimeStatus(recordingStatus(level: 0.4))
+        try store.saveKeyboardHandoffState(handoff(.recordingStarted))
+        controller.prepareInitialPresentationState()
+        try streamPartials(["do not keep this"])
+        defer { controller.stopObservingSharedState() }
+        controller.systemDictationDidStart()
+        XCTAssertEqual(try store.pendingCommand()?.action, .cancel)
+        XCTAssertTrue(insertedText.isEmpty)
+    }
+
+    func testIOSDictationStartingWhileIdleChangesNothing() throws {
+        controller.prepareInitialPresentationState()
+        controller.systemDictationDidStart()
+        XCTAssertNil(try store.pendingCommand())
+    }
+
+    func testTheKeyboardReportsWhetherIOSDictationIsOn() throws {
+        controller.systemDictationEnabled = true
+        controller.publishVisibilityHeartbeat()
+        XCTAssertEqual(try store.keyboardExtensionStatus()?.systemDictationEnabled, true)
+        controller.stopObservingSharedState()
+        XCTAssertEqual(try store.keyboardExtensionStatus()?.systemDictationEnabled, true)
+    }
+
+    // Keyboard hidden at completion: the app copies instead (copyRequired). The preview clears, nothing is inserted.
+    func testClipboardFallbackClearsThePreviewWithoutInserting() throws {
+        try store.claimRequest(.init(id: requestID))
+        try store.saveKeyboardRuntimeStatus(recordingStatus(level: 0.4))
+        try store.saveKeyboardHandoffState(handoff(.recordingStarted))
+        controller.prepareInitialPresentationState()
+        try streamPartials(["copied instead"])
+        try store.saveResult(.init(requestID: requestID, text: "Copied instead.", engineIdentifier: "test"))
+        try store.saveKeyboardHandoffState(handoff(.copyRequired))
+        controller.prepareInitialPresentationState()
+        XCTAssertNil(controller.livePreview)
+        XCTAssertTrue(insertedText.isEmpty)
+    }
+
+    // Full Access off: the App Group is unreachable, so there is no preview and nothing to insert.
+    func testWithoutSharedStoreAccessThereIsNoPreview() throws {
+        breakSharedStore()
+        controller.currentFullAccess = { false }
+        controller.prepareInitialPresentationState()
+        XCTAssertNil(controller.livePreview)
+        XCTAssertTrue(insertedText.isEmpty)
+    }
+
     // MARK: - Insertion
 
     func testCopyRequiredResultDoesNotInsertIntoANewKeyboardField() throws {
@@ -508,7 +645,7 @@ final class KeyboardControllerTests: XCTestCase {
     }
 }
 
-private final class StubEventBus: CrossProcessEventStreaming, @unchecked Sendable {
+final class StubEventBus: CrossProcessEventStreaming, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [CrossProcessEvent] = []
 

@@ -4,7 +4,6 @@ struct RootView: View {
     @Bindable var coordinator: DictationCoordinator
     @State private var selectedSection: AppSection = RootView.initialSection
     @State private var showsHistorySearch = false
-    @State private var isDrawerOpen = false
     @AppStorage(MuesliPreferences.appearanceModeKey) private var appearanceMode = MuesliAppearanceMode.system.rawValue
     @AppStorage(MuesliPreferences.accentThemeKey) private var accentTheme = MuesliAccentTheme.blue.rawValue
     @AppStorage(MuesliPreferences.pinnedSectionsKey) private var pinnedSectionsStorage = AppSection.defaultPinnedStorage
@@ -33,6 +32,8 @@ struct RootView: View {
         .overlay {
             if coordinator.isKeyboardHandoffActive {
                 KeyboardHandoffOverlay(coordinator: coordinator)
+            } else if coordinator.prepareTrip != nil {
+                PrepareTripView(coordinator: coordinator)
             }
         }
         .sheet(isPresented: $showsHistorySearch) { DashboardSearchView(coordinator: coordinator) }
@@ -62,8 +63,6 @@ struct RootView: View {
         }
         .onChange(of: coordinator.meetingNavigationRequestID) { _, sessionID in
             guard sessionID != nil else { return }
-            // Do not open the meeting underneath the drawer or search.
-            isDrawerOpen = false
             showsHistorySearch = false
             selectedSection = .meetings
         }
@@ -132,73 +131,21 @@ struct RootView: View {
                 }
                 .background(MuesliTheme.backgroundBase)
             } else {
-                // The tab bar floats over the content so lists scroll beneath
-                // its glass instead of stopping at an opaque strip.
-                pagedSectionContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentMargins(.bottom, MuesliTheme.Navigation.floatingBarClearance, for: .scrollContent)
-                    .ignoresSafeArea(.container, edges: .bottom)
-                    .overlay(alignment: .bottom) {
-                        MuesliTabSwitcher(
-                            selectedSection: $selectedSection,
-                            pinnedSections: pinnedSections
-                        )
-                            .padding(.horizontal, MuesliTheme.Navigation.horizontalInset)
-                            .padding(.bottom, MuesliTheme.spacing8)
-                            .padding(.top, MuesliTheme.spacing4)
-                    }
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    compactHeader
-                }
-                .overlay {
-                    CompactSidebarOverlay(
-                        isOpen: $isDrawerOpen,
+                VStack(spacing: 0) {
+                    sectionContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    MuesliTabSwitcher(
                         selectedSection: $selectedSection,
-                        pinnedSections: pinnedSections,
-                        onTogglePin: togglePinnedSection
+                        pinnedSections: pinnedSections
                     )
+                        .padding(.horizontal, MuesliTheme.Navigation.horizontalInset)
+                        .padding(.bottom, MuesliTheme.spacing8)
+                        .padding(.top, MuesliTheme.spacing4)
+                        .background(MuesliTheme.backgroundBase)
                 }
-                .contentShape(Rectangle())
             }
         }
-    }
-
-    private var compactHeader: some View {
-        ZStack {
-            HStack(spacing: MuesliTheme.spacing8) {
-                Image("MuesliAppIcon")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Text("muesli")
-                    .font(MuesliTheme.title2())
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("muesli")
-            .padding(.horizontal, 52)
-            .frame(maxWidth: .infinity)
-
-            HStack {
-                Button(action: openDrawer) {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(MuesliTheme.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .muesliGlassButton(cornerRadius: 22, tint: currentAccent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open sidebar")
-                Spacer(minLength: 0)
-                searchButton
-            }
-        }
-        .padding(.horizontal, MuesliTheme.spacing20)
-        .padding(.vertical, MuesliTheme.spacing8)
-        .background(MuesliTheme.backgroundBase)
     }
 
     private var searchButton: some View {
@@ -212,7 +159,6 @@ struct RootView: View {
         .accessibilityLabel("Search history")
         .accessibilityIdentifier("dashboard.search")
     }
-
     private var pinnedSections: [AppSection] {
         AppSection.pinnedSections(from: pinnedSectionsStorage)
     }
@@ -244,43 +190,11 @@ struct RootView: View {
         }
     }
 
-    private var pagedSectionContent: some View {
-        TabView(selection: $selectedSection) {
-            ForEach(pageSections, id: \.self) { section in
-                sectionView(for: section, isActive: selectedSection == section)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .tag(section)
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-    }
-
-    private var pageSections: [AppSection] {
-        var sections = pinnedSections
-        if !sections.contains(selectedSection) {
-            sections.append(selectedSection)
-        }
-        return sections
-    }
-
-    private func openDrawer() {
-        withAnimation(.snappy(duration: 0.24)) {
-            isDrawerOpen = true
-        }
-    }
-
-    private func closeDrawer() {
-        withAnimation(.snappy(duration: 0.24)) {
-            isDrawerOpen = false
-        }
-    }
-
     private func navigateToSettingsIfNeeded(_ requestID: UUID?) {
         guard requestID != nil else { return }
         if coordinator.hasCompletedOnboarding {
             selectedSection = .settings
         }
-        isDrawerOpen = false
     }
 
     private func togglePinnedSection(_ section: AppSection) {
@@ -528,42 +442,6 @@ private struct MuesliTabSwitcher: View {
             .muesliNavigationGlassSurface(
                 cornerRadius: MuesliTheme.Navigation.containerCornerRadius
             )
-        }
-    }
-}
-
-private struct CompactSidebarOverlay: View {
-    @Binding var isOpen: Bool
-    @Binding var selectedSection: AppSection
-    let pinnedSections: [AppSection]
-    let onTogglePin: (AppSection) -> Void
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            if isOpen {
-                MuesliTheme.backgroundBase.opacity(0.58)
-                    .ignoresSafeArea()
-                    .onTapGesture(perform: close)
-                    .transition(.opacity)
-            }
-
-            MuesliDrawer(
-                selectedSection: $selectedSection,
-                pinnedSections: pinnedSections,
-                onTogglePin: onTogglePin,
-                onClose: close
-            )
-            .frame(width: 312)
-            .offset(x: isOpen ? 0 : -328)
-            .opacity(isOpen ? 1 : 0)
-        }
-        .allowsHitTesting(isOpen)
-        .animation(.snappy(duration: 0.24), value: isOpen)
-    }
-
-    private func close() {
-        withAnimation(.snappy(duration: 0.24)) {
-            isOpen = false
         }
     }
 }
