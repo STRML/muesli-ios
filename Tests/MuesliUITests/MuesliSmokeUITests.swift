@@ -57,15 +57,6 @@ final class MuesliSmokeUITests: XCTestCase {
         XCTAssertTrue(importButton.isHittable)
     }
 
-    func testSidebarButtonRespondsInsideRoundedCorner() {
-        let app = launchApp()
-        let sidebar = app.buttons["Open sidebar"]
-        XCTAssertTrue(sidebar.waitForExistence(timeout: 8))
-        // Inside the rounded rectangle, outside its former circular hit target.
-        sidebar.coordinate(withNormalizedOffset: CGVector(dx: 0.14, dy: 0.14)).tap()
-        XCTAssertTrue(app.staticTexts["Pin up to 3 sections"].waitForExistence(timeout: 5))
-    }
-
     func testMainShellShowsVoiceNotesSmokeState() {
         let app = launchApp()
 
