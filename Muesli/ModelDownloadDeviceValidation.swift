@@ -18,7 +18,7 @@ final class ModelDownloadDeviceValidation: ModelBackgroundDownloadServiceDelegat
     /// Exercises checksum rejection and the real background HF fallback on a
     /// development device. Never active in the production bundle or Release.
     nonisolated static func applyingFaultIfRequested(_ manifest: ModelDownloadManifest) -> ModelDownloadManifest {
-        guard Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev",
+        guard Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev",
               ProcessInfo.processInfo.arguments.contains("--muesli-validate-mirror-corruption") else { return manifest }
         let files = manifest.files.enumerated().map { index, file in
             ModelDownloadFile(remotePath: file.remotePath, localPath: file.localPath, remoteURL: file.remoteURL,
@@ -31,7 +31,7 @@ final class ModelDownloadDeviceValidation: ModelBackgroundDownloadServiceDelegat
 
     static func runIfRequested() async {
         let arguments = ProcessInfo.processInfo.arguments
-        guard !started, Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev",
+        guard !started, Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev",
               let index = arguments.firstIndex(of: "--muesli-validate-models"), arguments.indices.contains(index + 1) else { return }
         started = true
         let previousIdleTimer = UIApplication.shared.isIdleTimerDisabled

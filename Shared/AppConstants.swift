@@ -1,14 +1,14 @@
 import Foundation
 
 enum MuesliAppConstants {
-    static let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.phequals7.muesli.ios"
+    static let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.samuelreed.muesli.ios"
     static let appGroupIdentifier = configuredValue(
         forInfoDictionaryKey: "MuesliAppGroupIdentifier",
-        fallback: "group.com.phequals7.muesli"
+        fallback: "group.com.samuelreed.muesli"
     )
     static let crossProcessPrefix = configuredValue(
         forInfoDictionaryKey: "MuesliCrossProcessPrefix",
-        fallback: "com.phequals7.muesli"
+        fallback: "com.samuelreed.muesli"
     )
     static let urlScheme = configuredValue(
         forInfoDictionaryKey: "MuesliURLScheme",
@@ -19,6 +19,11 @@ enum MuesliAppConstants {
     static let settingsHost = "settings"
     static let meetingHost = "meeting"
     static let debugHost = "debug"
+    /// The keyboard sends the app here when dictation is not ready: load the model, then say when to come back.
+    static let prepareHost = "prepare"
+    /// Just open the app. Used for "Open Muesli" when something has stalled.
+    static let openHost = "open"
+    static let tripQueryItem = "trip"
     static let resetOnboardingPath = "/reset-onboarding"
     static let resetOnboardingLaunchArgument = "--muesli-reset-onboarding"
     static let uiTestingLaunchArgument = "--muesli-ui-testing"

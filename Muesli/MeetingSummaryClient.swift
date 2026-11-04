@@ -21,8 +21,6 @@ enum MeetingSummaryError: Error, LocalizedError {
 }
 
 enum MeetingSummaryClient {
-    static let openRouterAPIKeyAccount = "openrouter_api_key"
-
     private static let openRouterURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
     private static let maxOutputTokens = 16_384
     private static let keychain = KeychainStore(service: "\(MuesliAppConstants.bundleIdentifier).summary")
@@ -41,8 +39,16 @@ enum MeetingSummaryClient {
     Write the title in the same language as the transcript.
     """
 
+    #if DEBUG
+    /// Tests set this so they never touch the Keychain, which the CI test host cannot use.
+    nonisolated(unsafe) static var anthropicAPIKeyOverrideForTesting: String?
+    #endif
+
     static func storedAPIKey(for backend: MeetingSummaryBackend) -> String {
-        (try? keychain.string(for: "\(backend.rawValue)_api_key")) ?? ""
+        #if DEBUG
+        if backend == .anthropic, let override = anthropicAPIKeyOverrideForTesting { return override }
+        #endif
+        return (try? keychain.string(for: "\(backend.rawValue)_api_key")) ?? ""
     }
 
     static func saveAPIKey(_ apiKey: String, for backend: MeetingSummaryBackend) throws {
@@ -54,6 +60,24 @@ enum MeetingSummaryClient {
 
     static func storedOpenRouterAPIKey() -> String { storedAPIKey(for: .openRouter) }
     static func saveOpenRouterAPIKey(_ key: String) throws { try saveAPIKey(key, for: .openRouter) }
+    static func storedAnthropicAPIKey() -> String { storedAPIKey(for: .anthropic) }
+    static func saveAnthropicAPIKey(_ key: String) throws { try saveAPIKey(key, for: .anthropic) }
+    static func storedCustomLLMAPIKey() -> String { storedAPIKey(for: .customLLM) }
+    static func saveCustomLLMAPIKey(_ key: String) throws { try saveAPIKey(key, for: .customLLM) }
+
+    /// One completion on the provider chosen in Settings, for voice rewrite (Quill). The user is waiting at the
+    /// keyboard: a fixed token budget, no streaming and a short timeout.
+    static func completeForQuill(system: String, user: String) async throws -> String {
+        guard MuesliPreferences.isVoiceRewriteConfigured else {
+            throw VoiceRewriteError.notConfigured
+        }
+        let configuration = MeetingSummaryConfiguration.current()
+        return try await generate(
+            backend: configuration.backend, model: configuration.model, apiKey: configuration.apiKey,
+            baseURL: configuration.baseURL,
+            systemPrompt: system, userPrompt: user, maxTokens: 8_000, interactiveTimeout: 30
+        )
+    }
 
     static func summarize(
         transcript: String,
@@ -115,25 +139,44 @@ enum MeetingSummaryClient {
         """
     }
 
-    private static func generate(backend: MeetingSummaryBackend, model: String, apiKey: String, baseURL: String,
-                                 systemPrompt: String, userPrompt: String, maxTokens: Int) async throws -> String {
+    /// The one place a request is routed: summaries, titles and Quill all go through here. `interactiveTimeout`
+    /// marks a request the user is waiting on (Quill): it keeps `maxTokens` as the budget, never streams, and
+    /// gives up after that many seconds.
+    private static func generate(backend: MeetingSummaryBackend, model: String, apiKey: String, baseURL: String = "",
+                                 systemPrompt: String, userPrompt: String, maxTokens: Int,
+                                 interactiveTimeout: TimeInterval? = nil) async throws -> String {
         try Task.checkCancellation()
-        if backend == .chatGPT {
-            return try await callChatGPT(systemPrompt: systemPrompt, userPrompt: userPrompt, model: model)
-        }
-        if backend == .customLLM {
-            // The key is optional here: a server on a private network may not ask for one.
-            guard let url = CustomLLMEndpoint.chatCompletionsURL(from: baseURL), !model.isEmpty else {
-                throw MeetingSummaryError.missingCredentials(backend)
-            }
+        let timeout = interactiveTimeout ?? 300
+        switch backend {
+        case .chatGPT:
+            return try await callChatGPT(systemPrompt: systemPrompt, userPrompt: userPrompt, model: model,
+                                         timeout: interactiveTimeout)
+        case .customLLM:
+            let effectiveBaseURL = baseURL.isEmpty ? MuesliPreferences.customLLMBaseURL : baseURL
+            guard let url = CustomLLMEndpoint.chatCompletionsURL(from: effectiveBaseURL),
+                  !model.isEmpty
+            else { throw MeetingSummaryError.missingCredentials(.customLLM) }
+            // The key is optional: a server on the user's own network may not ask for one.
             return try await callChatCompletions(url: url, backend: backend.label, apiKey: apiKey,
-                model: model, systemPrompt: systemPrompt, userPrompt: userPrompt, maxTokens: maxTokens, extraHeaders: [:])
+                model: model, systemPrompt: systemPrompt, userPrompt: userPrompt, maxTokens: maxTokens,
+                extraHeaders: [:], timeout: timeout, session: CustomLLMSession.shared)
+        case .openRouter, .openAI, .anthropic:
+            break
         }
         guard !apiKey.isEmpty else { throw MeetingSummaryError.missingCredentials(backend) }
         if backend == .openRouter {
             return try await callChatCompletions(url: openRouterURL, backend: backend.label, apiKey: apiKey,
                 model: model, systemPrompt: systemPrompt, userPrompt: userPrompt, maxTokens: maxTokens,
-                extraHeaders: ["X-OpenRouter-Title": "Muesli"])
+                extraHeaders: ["X-OpenRouter-Title": "Muesli"], timeout: timeout)
+        }
+        if let interactiveTimeout {
+            var request = try publicAPIRequest(backend: backend, model: model, apiKey: apiKey,
+                                               systemPrompt: systemPrompt, userPrompt: userPrompt, maxTokens: maxTokens)
+            request.timeoutInterval = interactiveTimeout
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try Task.checkCancellation()
+            try validateHTTPResponse(response, data: data, backend: backend.label)
+            return try publicAPIText(data, backend: backend)
         }
         let limit: Int
         if backend == .anthropic {
@@ -261,14 +304,18 @@ enum MeetingSummaryClient {
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int,
-        extraHeaders: [String: String]
+        extraHeaders: [String: String],
+        timeout: TimeInterval = 300,
+        session: URLSession? = nil
     ) async throws -> String {
         let request = try chatCompletionsRequest(url: url, apiKey: apiKey, model: model,
-            systemPrompt: systemPrompt, userPrompt: userPrompt, extraHeaders: extraHeaders)
+            systemPrompt: systemPrompt, userPrompt: userPrompt, extraHeaders: extraHeaders, timeout: timeout)
         do {
-            let session = URLSession(configuration: ChatGPTResponsesTransport.sessionConfiguration(streaming: false))
-            defer { session.invalidateAndCancel() }
-            let (data, response) = try await session.data(for: request)
+            // A caller's session (Custom LLM's redirect guard) is shared; a session made here is ours to close.
+            let ownSession = session == nil
+                ? URLSession(configuration: ChatGPTResponsesTransport.sessionConfiguration(streaming: false)) : nil
+            defer { ownSession?.invalidateAndCancel() }
+            let (data, response) = try await (session ?? ownSession!).data(for: request)
             try Task.checkCancellation()
             try validateHTTPResponse(response, data: data, backend: backend)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -288,7 +335,8 @@ enum MeetingSummaryClient {
     }
 
     static func chatCompletionsRequest(url: URL, apiKey: String, model: String, systemPrompt: String,
-                                       userPrompt: String, extraHeaders: [String: String]) throws -> URLRequest {
+                                       userPrompt: String, extraHeaders: [String: String],
+                                       timeout: TimeInterval = 300) throws -> URLRequest {
         let body: [String: Any] = [
             "model": model,
             "messages": [
@@ -298,7 +346,7 @@ enum MeetingSummaryClient {
         ]
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 300
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -310,12 +358,14 @@ enum MeetingSummaryClient {
         return request
     }
 
-    private static func callChatGPT(systemPrompt: String, userPrompt: String, model: String) async throws -> String {
+    private static func callChatGPT(systemPrompt: String, userPrompt: String, model: String,
+                                    timeout: TimeInterval? = nil) async throws -> String {
         let (token, accountID) = try await ChatGPTAuthManager.shared.validAccessToken()
         try Task.checkCancellation()
         let body: [String: Any] = ["model": model, "store": false, "stream": true, "instructions": systemPrompt,
             "input": [["role": "user", "content": [["type": "input_text", "text": userPrompt]]]] as [[String: Any]]]
-        let request = try ChatGPTResponsesTransport.makeRequest(body: body, token: token, accountID: accountID)
+        var request = try ChatGPTResponsesTransport.makeRequest(body: body, token: token, accountID: accountID)
+        if let timeout { request.timeoutInterval = timeout }
         let session = URLSession(configuration: ChatGPTResponsesTransport.sessionConfiguration())
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
@@ -396,7 +446,7 @@ struct MeetingSummaryConfiguration {
 
     static func current() -> Self {
         let backend = MuesliPreferences.meetingSummaryBackend
-        return Self(backend: backend, model: MuesliPreferences.summaryModel(for: backend),
+        return Self(backend: backend, model: MuesliPreferences.model(for: backend),
                     template: MuesliPreferences.meetingTemplate, apiKey: MeetingSummaryClient.storedAPIKey(for: backend),
                     baseURL: MuesliPreferences.customLLMBaseURL)
     }

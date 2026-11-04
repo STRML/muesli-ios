@@ -30,6 +30,35 @@ final class MuesliPreferencesTests: XCTestCase {
         XCTAssertFalse(MuesliPreferences.keyboardSessionModeEnabled)
     }
 
+    // Matrix row S2: Autocorrect is on until the user turns it off.
+    func testKeyboardAutocorrectDefaultsOnAndKeepsAnExplicitOptOut() {
+        let defaults = UserDefaults.standard
+        let key = MuesliPreferences.keyboardAutocorrectKey
+        let original = defaults.object(forKey: key)
+        defer {
+            if let original { defaults.set(original, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.removeObject(forKey: key)
+        XCTAssertTrue(MuesliPreferences.keyboardAutocorrectEnabled)
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(MuesliPreferences.keyboardAutocorrectEnabled)
+    }
+
+    func testKeyboardLiveTypingDefaultsOnAndKeepsAnExplicitOptOut() {
+        let defaults = UserDefaults.standard
+        let key = MuesliPreferences.keyboardLiveTypingKey
+        let original = defaults.object(forKey: key)
+        defer {
+            if let original { defaults.set(original, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.removeObject(forKey: key)
+        XCTAssertTrue(MuesliPreferences.keyboardLiveTypingEnabled)
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(MuesliPreferences.keyboardLiveTypingEnabled)
+    }
+
     func testLongVoiceNoteThresholdClampsToSupportedRange() {
         XCTAssertEqual(MuesliPreferences.clampedLongVoiceNoteThreshold(5), 30)
         XCTAssertEqual(MuesliPreferences.clampedLongVoiceNoteThreshold(60), 60)
@@ -76,6 +105,77 @@ final class MuesliPreferencesTests: XCTestCase {
 
         defaults.set(false, forKey: MuesliPreferences.liveActivitiesForMeetingsKey)
         XCTAssertFalse(MuesliPreferences.liveActivitiesForMeetingsEnabled)
+    }
+
+    func testNewInstallsDefaultToCustomLLMAndASavedBackendStillWins() {
+        let defaults = UserDefaults.standard
+        let key = MuesliPreferences.meetingSummaryBackendKey
+        let originalValue = defaults.object(forKey: key)
+        defer {
+            if let originalValue {
+                defaults.set(originalValue, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(MuesliPreferences.meetingSummaryBackend, .customLLM)
+
+        defaults.set("not-a-backend", forKey: key)
+        XCTAssertEqual(MuesliPreferences.meetingSummaryBackend, .customLLM)
+
+        defaults.set(MeetingSummaryBackend.openRouter.rawValue, forKey: key)
+        XCTAssertEqual(MuesliPreferences.meetingSummaryBackend, .openRouter)
+
+        defaults.set(MeetingSummaryBackend.chatGPT.rawValue, forKey: key)
+        XCTAssertEqual(MuesliPreferences.meetingSummaryBackend, .chatGPT)
+    }
+
+    func testEveryCloudSummaryBackendSaysWhereTranscriptsGo() {
+        XCTAssertEqual(
+            MeetingSummaryBackend.openRouter.cloudDestinationNote,
+            "Meeting transcripts and your notes are sent to OpenRouter and the model provider you pick."
+        )
+        XCTAssertEqual(
+            MeetingSummaryBackend.chatGPT.cloudDestinationNote,
+            "Meeting transcripts and your notes are sent to OpenAI through your ChatGPT account."
+        )
+        XCTAssertEqual(
+            MeetingSummaryBackend.anthropic.cloudDestinationNote,
+            "Meeting transcripts and your notes are sent to Anthropic."
+        )
+        XCTAssertNil(MeetingSummaryBackend.customLLM.cloudDestinationNote)
+    }
+
+    func testEveryHostedProviderSaysWhereQuillTextGoes() {
+        for backend in MeetingSummaryBackend.allCases where backend != .customLLM {
+            XCTAssertNotNil(backend.quillDestinationNote, "\(backend) sends Quill text away without saying so")
+        }
+        XCTAssertNil(MeetingSummaryBackend.customLLM.quillDestinationNote)
+    }
+
+    func testAnthropicModelDefaultsAndKeepsACustomChoice() {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: MuesliPreferences.anthropicModelKey)
+        defer {
+            if let original { defaults.set(original, forKey: MuesliPreferences.anthropicModelKey) }
+            else { defaults.removeObject(forKey: MuesliPreferences.anthropicModelKey) }
+        }
+        defaults.removeObject(forKey: MuesliPreferences.anthropicModelKey)
+        XCTAssertEqual(MuesliPreferences.anthropicModel, MeetingSummaryBackend.defaultAnthropicModel)
+        XCTAssertEqual(MuesliPreferences.model(for: .anthropic), MeetingSummaryBackend.defaultAnthropicModel)
+        defaults.set("  claude-haiku-5-5 ", forKey: MuesliPreferences.anthropicModelKey)
+        XCTAssertEqual(MuesliPreferences.anthropicModel, "claude-haiku-5-5")
+        XCTAssertTrue(SummaryModelPreset.anthropicModels.contains { $0.id == MeetingSummaryBackend.defaultAnthropicModel })
+    }
+
+    func testAnthropicModelsAreReportedByPresetOnly() {
+        XCTAssertEqual(
+            SummaryModelPreset.telemetryIdentifier(for: "claude-haiku-5-5", backend: .anthropic),
+            "claude-haiku-5-5"
+        )
+        XCTAssertEqual(SummaryModelPreset.telemetryIdentifier(for: "my-private-model", backend: .anthropic), "custom")
     }
 
     func testOpenRouterModelReturnsCustomStoredValue() {

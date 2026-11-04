@@ -9,7 +9,7 @@ struct MuesliApp: App {
     private var isUITesting: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains(MuesliAppConstants.uiTestingLaunchArgument)
-            || (Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev"
+            || (Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev"
                 && ProcessInfo.processInfo.arguments.contains("--muesli-validate-models"))
         #else
         false
@@ -23,6 +23,7 @@ struct MuesliApp: App {
             fillerWordRemoval: MuesliPreferences.fillerWordRemovalEnabled,
             customDictionary: MuesliPreferences.customDictionaryEnabled
         )
+        DiagnosticsSystemObservers.install()
     }
 
     var body: some Scene {
@@ -40,7 +41,7 @@ struct MuesliApp: App {
             }
                 #if DEBUG
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev",
+                    if Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev",
                        ProcessInfo.processInfo.arguments.contains("--muesli-validate-models") {
                         ModelValidationProgressView()
                     }
@@ -51,6 +52,7 @@ struct MuesliApp: App {
                         // A cold launch may not report a scene-phase change.
                         KeyboardSpeechModelSync.sync()
                     }
+                    DiagnosticsShipper.shared.settingsChanged()
                     #if DEBUG
                     await ModelDownloadDeviceValidation.runIfRequested()
                     #endif
@@ -88,6 +90,10 @@ struct MuesliApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     coordinator.recordCaptureLifecycle("scene.\(phase)")
+                    if phase == .background {
+                        DiagnosticsShipper.shared.sceneDidEnterBackground()
+                        coordinator.prepareTripDidEnterBackground()
+                    }
                     if phase == .active {
                         coordinator.refreshAudioImports()
                         coordinator.refreshDownloadedModels()
@@ -98,8 +104,9 @@ struct MuesliApp: App {
                     }
                     if phase == .active, !isUITesting {
                         coordinator.refreshInlineKeyboardHistory()
+                        coordinator.reconcileKeyboardMicActivity()
                         coordinator.reconcileMeetingRuntime(reason: "foreground")
-                        coordinator.prewarmModelIfNeeded(reason: "foreground")
+                        coordinator.prewarmModelIfNeeded(.foreground)
                         coordinator.syncICloudTextIfEnabled(reason: "foreground")
                         coordinator.recoverLongVoiceNotesIfNeeded()
                         KeyboardSpeechModelSync.sync()
