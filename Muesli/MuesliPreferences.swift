@@ -5,8 +5,14 @@ enum MuesliPreferences {
     static let accentThemeKey = "muesli.appearance.accent"
     static let liveActivitiesForDictationsKey = "muesli.liveActivities.dictations"
     static let liveActivitiesForMeetingsKey = "muesli.liveActivities.meetings"
+    static let liveActivitiesForKeyboardMicKey = "muesli.liveActivities.keyboardMic"
 
     static let keyboardSessionModeKey = "muesli.keyboardSession.enabled"
+    static let keyboardMicAutoOffMinutesKey = "muesli.keyboardSession.autoOffMinutes"
+    static let keyboardAutocorrectKey = "muesli.keyboard.autocorrect"
+    static let keyboardLiveTypingKey = "muesli.keyboard.liveTyping"
+    static let keyboardLayoutKey = "muesli.keyboard.layout"
+    static let keyboardDictatePanelWhileRecordingKey = "muesli.keyboard.dictatePanelWhileRecording"
     static let retiredKeyboardSessionModeKey = "muesli.keyboardSession.keepReadyBetweenDictations"
 
     static func migrateKeyboardSessionPreference(in defaults: UserDefaults = .standard) {
@@ -31,13 +37,21 @@ enum MuesliPreferences {
     static let openAIModelKey = "muesli.meetings.summary.openAI.model"
     static let anthropicModelKey = "muesli.meetings.summary.anthropic.model"
     static let chatGPTModelKey = "muesli.meetings.summary.chatGPT.model"
+    static let customLLMBaseURLKey = "muesli.meetings.summary.customLLM.baseURL"
+    static let customLLMModelKey = "muesli.meetings.summary.customLLM.model"
+    static let remoteProcessingEnabledKey = "muesli.transcription.remoteProcessing.enabled"
+    /// Opt-in diagnostics shipping to the user's own server. Off by default.
+    static let diagnosticsShippingEnabledKey = "muesli.diagnostics.shipping.enabled"
+    /// The host the user said they trust although it does not look private. A different host needs a new answer.
+    static let diagnosticsAcknowledgedHostKey = "muesli.diagnostics.shipping.acknowledgedHost"
+    /// Where diagnostics go when the user does not want the AI Services server. Empty means use that one.
+    static let diagnosticsEndpointURLKey = "muesli.diagnostics.shipping.endpointURL"
+    static let diagnosticsDeviceIDKey = "muesli.diagnostics.deviceID"
     static let meetingTemplateKey = "muesli.meetings.template"
     static let iCloudSyncEnabledKey = "muesli.sync.icloud.enabled"
     static let pinnedSectionsKey = "muesli.navigation.pinnedSections"
     static let actionButtonOnboardingCompletedKey = "muesli.actionButton.onboarding.completed"
     static let actionButtonSelectedModeKey = "muesli.actionButton.selectedMode"
-    static let actionButtonVerifiedModePrefix = "muesli.actionButton.verified."
-    static let actionButtonInvitationDismissedKey = "muesli.actionButton.invitation.dismissed"
 
     static var appearanceMode: MuesliAppearanceMode {
         MuesliAppearanceMode(
@@ -55,8 +69,45 @@ enum MuesliPreferences {
         bool(for: liveActivitiesForDictationsKey, defaultValue: true)
     }
 
+    /// Off unless the user turns it on, including for people who had the card before this switch existed.
+    static var liveActivitiesForKeyboardMicEnabled: Bool {
+        bool(for: liveActivitiesForKeyboardMicKey, defaultValue: KeyboardMicCardPolicy.keyboardMicSwitchDefault)
+    }
+
     static var liveActivitiesForMeetingsEnabled: Bool {
         bool(for: liveActivitiesForMeetingsKey, defaultValue: true)
+    }
+
+    /// Idle minutes before the keyboard mic turns itself off; 0 means never.
+    static var keyboardMicAutoOffMinutes: Int {
+        let stored = UserDefaults.standard.object(forKey: keyboardMicAutoOffMinutesKey) as? Int
+        return KeyboardMicAutoOff.resolved(minutes: stored ?? KeyboardMicAutoOff.defaultMinutes)
+    }
+
+    /// Autocorrect on the Muesli keyboard. On until the user turns it off; the keyboard reads it from the shared
+    /// store, which the coordinator fills from here.
+    static var keyboardAutocorrectEnabled: Bool {
+        bool(for: keyboardAutocorrectKey, defaultValue: true)
+    }
+
+    /// Dictated words appear in the field while you speak. On until the user turns it off; the keyboard reads it
+    /// from the shared store, which the coordinator fills from here.
+    static var keyboardLiveTypingEnabled: Bool {
+        bool(for: keyboardLiveTypingKey, defaultValue: true)
+    }
+
+    /// Whether the Full keyboard switches to the Dictate panel while recording. Off until the user turns it on: the
+    /// Type page stays. The keyboard reads it from the shared store, which the coordinator fills from here.
+    static var keyboardDictatePanelWhileRecordingEnabled: Bool {
+        bool(for: keyboardDictatePanelWhileRecordingKey, defaultValue: false)
+    }
+
+    /// Full or minimal keyboard. Full until the user picks Minimal; a stored value this build does not know is Full
+    /// too. The keyboard reads it from the shared store, which the coordinator fills from here.
+    static var keyboardLayout: KeyboardLayout { keyboardLayout(in: .standard) }
+
+    static func keyboardLayout(in defaults: UserDefaults) -> KeyboardLayout {
+        defaults.string(forKey: keyboardLayoutKey).flatMap(KeyboardLayout.init(rawValue:)) ?? .fallback
     }
 
     static var keyboardSessionModeEnabled: Bool {
@@ -131,7 +182,7 @@ enum MuesliPreferences {
     static var meetingSummaryBackend: MeetingSummaryBackend {
         MeetingSummaryBackend(
             rawValue: UserDefaults.standard.string(forKey: meetingSummaryBackendKey) ?? ""
-        ) ?? .openRouter
+        ) ?? .defaultBackend
     }
 
     static var meetingTemplate: MeetingTemplatePreset {
@@ -147,21 +198,113 @@ enum MuesliPreferences {
         return trimmedValue
     }
 
+    static var anthropicModel: String {
+        let value = UserDefaults.standard.string(forKey: anthropicModelKey) ?? ""
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedValue.isEmpty else { return MeetingSummaryBackend.defaultAnthropicModel }
+        return trimmedValue
+    }
+
+    static var customLLMBaseURL: String {
+        (UserDefaults.standard.string(forKey: customLLMBaseURLKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var customLLMModel: String {
+        (UserDefaults.standard.string(forKey: customLLMModelKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Opt-in, off by default. Reads the stored choice only; `isRemoteProcessingActive` also needs an endpoint.
+    static var remoteProcessingEnabled: Bool {
+        bool(for: remoteProcessingEnabledKey, defaultValue: false)
+    }
+
+    static var diagnosticsShippingEnabled: Bool {
+        bool(for: diagnosticsShippingEnabledKey, defaultValue: false)
+    }
+
+    static var diagnosticsEndpointURL: String {
+        (UserDefaults.standard.string(forKey: diagnosticsEndpointURLKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var diagnosticsAcknowledgedHost: String? {
+        let host = UserDefaults.standard.string(forKey: diagnosticsAcknowledgedHostKey) ?? ""
+        return host.isEmpty ? nil : host
+    }
+
+    /// A random id for this install, made on first use. Not tied to the Apple ID, the device name or iCloud.
+    static var diagnosticsDeviceID: String {
+        let defaults = UserDefaults.standard
+        if let existing = defaults.string(forKey: diagnosticsDeviceIDKey), UUID(uuidString: existing) != nil {
+            return existing
+        }
+        return resetDiagnosticsDeviceID()
+    }
+
+    @discardableResult
+    static func resetDiagnosticsDeviceID() -> String {
+        let fresh = UUID().uuidString
+        UserDefaults.standard.set(fresh, forKey: diagnosticsDeviceIDKey)
+        return fresh
+    }
+
+    static var hasCustomLLMEndpoint: Bool {
+        CustomLLMEndpoint.transcriptionsURL(from: customLLMBaseURL) != nil
+    }
+
+    /// The setting counts only while a Custom LLM endpoint is set and Custom LLM is the summary backend, where its
+    /// checkbox lives; a choice left over from a removed endpoint or another backend is ignored.
+    static var isRemoteProcessingActive: Bool {
+        RemoteTranscriptionPolicy.isSettingActive(
+            stored: remoteProcessingEnabled,
+            endpointConfigured: hasCustomLLMEndpoint,
+            summaryBackendIsCustomLLM: meetingSummaryBackend == .customLLM
+        )
+    }
+
+    /// Voice rewrite (Quill) runs on the same provider as meeting summaries, so it is offered only when that
+    /// provider is ready to answer: a server URL and model, an API key, or a ChatGPT sign-in.
+    static var isVoiceRewriteConfigured: Bool {
+        isProviderConfigured(meetingSummaryBackend)
+    }
+
+    /// The model the stored settings pick for a provider.
+    static func model(for backend: MeetingSummaryBackend) -> String {
+        switch backend {
+        case .customLLM: customLLMModel
+        case .openRouter: openRouterModel
+        case .chatGPT: chatGPTModel
+        case .openAI: storedModel(for: .openAI)
+        case .anthropic: anthropicModel
+        }
+    }
+
+    private static func storedModel(for backend: MeetingSummaryBackend) -> String {
+        let value = UserDefaults.standard.string(forKey: backend.modelPreferenceKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? backend.defaultModel : value
+    }
+
+    static func isProviderConfigured(_ backend: MeetingSummaryBackend) -> Bool {
+        switch backend {
+        case .customLLM:
+            CustomLLMEndpoint.chatCompletionsURL(from: customLLMBaseURL) != nil && !customLLMModel.isEmpty
+        case .openRouter:
+            !MeetingSummaryClient.storedOpenRouterAPIKey().isEmpty
+        case .openAI, .anthropic:
+            !MeetingSummaryClient.storedAPIKey(for: backend).isEmpty
+        case .chatGPT:
+            ChatGPTAuthManager.hasStoredSession
+        }
+    }
+
     static var chatGPTModel: String {
         let value = UserDefaults.standard.string(forKey: chatGPTModelKey) ?? ""
         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedValue.isEmpty else { return MeetingSummaryBackend.defaultChatGPTModel }
         return trimmedValue
-    }
-
-    static func summaryModel(for backend: MeetingSummaryBackend) -> String {
-        switch backend {
-        case .chatGPT: return chatGPTModel
-        case .openRouter: return openRouterModel
-        case .openAI, .anthropic:
-            let value = UserDefaults.standard.string(forKey: backend.modelPreferenceKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return value.isEmpty ? backend.defaultModel : value
-        }
     }
 
     static func liveActivitiesEnabled(for kind: RecordingSessionKind) -> Bool {
@@ -185,9 +328,15 @@ enum MeetingSummaryBackend: String, CaseIterable, Identifiable {
     case chatGPT = "chatgpt"
     case openAI = "openai"
     case anthropic = "anthropic"
+    case customLLM = "custom_llm"
 
+    /// New installs start on the user's own server, so nothing points at a hosted provider until they pick one.
+    /// A saved choice always wins.
+    static let defaultBackend = MeetingSummaryBackend.customLLM
     static let defaultOpenRouterModel = "openrouter/free"
     static let defaultChatGPTModel = "gpt-6.1-sol"
+    static let defaultOpenAIModel = "gpt-6.1-sol"
+    static let defaultAnthropicModel = "claude-sonnet-5-5"
 
     var id: String { rawValue }
 
@@ -197,8 +346,57 @@ enum MeetingSummaryBackend: String, CaseIterable, Identifiable {
             "OpenRouter"
         case .chatGPT:
             "ChatGPT"
-        case .openAI: "OpenAI API"
-        case .anthropic: "Anthropic"
+        case .openAI:
+            "OpenAI API"
+        case .anthropic:
+            "Anthropic"
+        case .customLLM:
+            "Custom"
+        }
+    }
+
+    /// Shown under the backend picker in Settings and onboarding: which hosted service receives meeting text.
+    /// Custom LLM has its own line beside the server URL field.
+    var cloudDestinationNote: String? {
+        switch self {
+        case .openRouter:
+            "Meeting transcripts and your notes are sent to OpenRouter and the model provider you pick."
+        case .chatGPT:
+            "Meeting transcripts and your notes are sent to OpenAI through your ChatGPT account."
+        case .openAI:
+            "Meeting transcripts and your notes are sent to OpenAI."
+        case .anthropic:
+            "Meeting transcripts and your notes are sent to Anthropic."
+        case .customLLM:
+            nil
+        }
+    }
+
+    /// What has to be set up before this provider can answer, for "Quill stays off until ...".
+    var setupRequirement: String {
+        switch self {
+        case .openRouter: "an OpenRouter API key is set"
+        case .chatGPT: "you sign in with ChatGPT"
+        case .openAI: "an OpenAI API key is set"
+        case .anthropic: "an Anthropic API key is set"
+        case .customLLM: "a server URL and model are set"
+        }
+    }
+
+    /// What Quill sends where, for the line under the provider picker. A hosted provider receives the text Quill
+    /// is asked to rewrite; Custom has its own line beside the server URL.
+    var quillDestinationNote: String? {
+        switch self {
+        case .openRouter:
+            "Quill sends the text it rewrites to OpenRouter and the model provider you pick."
+        case .chatGPT:
+            "Quill sends the text it rewrites to OpenAI through your ChatGPT account."
+        case .openAI:
+            "Quill sends the text it rewrites to OpenAI."
+        case .anthropic:
+            "Quill sends the text it rewrites to Anthropic."
+        case .customLLM:
+            nil
         }
     }
 
@@ -208,15 +406,18 @@ enum MeetingSummaryBackend: String, CaseIterable, Identifiable {
         case .openRouter: MuesliPreferences.openRouterModelKey
         case .openAI: MuesliPreferences.openAIModelKey
         case .anthropic: MuesliPreferences.anthropicModelKey
+        case .customLLM: MuesliPreferences.customLLMModelKey
         }
     }
 
+    /// A custom server's model names are the user's own: no presets, and they never go to telemetry.
     var presets: [SummaryModelPreset] {
         switch self {
         case .chatGPT: SummaryModelPreset.chatGPTModels
         case .openRouter: SummaryModelPreset.openRouterModels
         case .openAI: SummaryModelPreset.openAIModels
         case .anthropic: SummaryModelPreset.anthropicModels
+        case .customLLM: []
         }
     }
 
@@ -226,8 +427,12 @@ enum MeetingSummaryBackend: String, CaseIterable, Identifiable {
             Self.defaultOpenRouterModel
         case .chatGPT:
             Self.defaultChatGPTModel
-        case .openAI: "gpt-6.1-sol"
-        case .anthropic: "claude-sonnet-5-5"
+        case .openAI:
+            Self.defaultOpenAIModel
+        case .anthropic:
+            Self.defaultAnthropicModel
+        case .customLLM:
+            ""
         }
     }
 }
@@ -244,11 +449,12 @@ struct SummaryModelPreset: Identifiable, Hashable {
         .init(id: "gpt-6-luna", label: "GPT-6 Luna"),
     ]
     static let openAIModels = chatGPTModels + [.init(id: "chat-latest", label: "Chat Latest")]
+
     static let anthropicModels: [SummaryModelPreset] = [
-        .init(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
-        .init(id: "claude-opus-5-5", label: "Claude Opus 5.5"),
-        .init(id: "claude-fable-5-1", label: "Claude Fable 5.1"),
-        .init(id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5"),
+        SummaryModelPreset(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 (default)"),
+        SummaryModelPreset(id: "claude-haiku-5-5", label: "Claude Haiku 5.5 (fastest)"),
+        SummaryModelPreset(id: "claude-opus-5-5", label: "Claude Opus 5.5"),
+        SummaryModelPreset(id: "claude-fable-5-1", label: "Claude Fable 5.1"),
     ]
 
     static let openRouterModels: [SummaryModelPreset] = [

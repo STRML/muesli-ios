@@ -103,6 +103,14 @@ final class ChatGPTAuthManager {
 
     var isAuthenticated: Bool { (try? loadTokens()) != nil }
 
+    /// Whether a ChatGPT sign-in is stored, in the current record or the legacy per-token accounts.
+    /// It reads the keychain only, so any actor can ask.
+    nonisolated static var hasStoredSession: Bool {
+        let store = KeychainStore(service: "\(MuesliAppConstants.bundleIdentifier).chatgpt-auth")
+        if (try? store.string(for: "session")) != nil { return true }
+        return ((try? store.string(for: "access_token")) ?? nil)?.isEmpty == false
+    }
+
     // Uses the Codex device-code protocol, avoiding a localhost listener on iOS.
     // https://github.com/openai/codex/blob/main/codex-rs/login/src/device_code_auth.rs
     func signIn(onCode: @MainActor (ChatGPTDeviceCode) -> Void) async throws {

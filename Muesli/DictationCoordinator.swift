@@ -3,6 +3,7 @@ import Foundation
 @preconcurrency import FluidAudio
 import Observation
 import UIKit
+import UserNotifications
 
 struct NotepadBurstCompletion: Equatable, Identifiable {
     let id: UUID
@@ -35,6 +36,8 @@ private enum RecordingStartOutcome: Sendable, Equatable {
 @Observable
 final class DictationCoordinator {
     private var recordingStartupInProgress = false
+    /// Who last cancelled a dictation, so the task that finds its request gone can say why.
+    private var lastDictationCancel: (request: UUID, source: DictationCancelSource)?
     private static let onboardingCompletedKey = "muesli.onboarding.completed"
     private static let userNameKey = "muesli.onboarding.userName"
     private static let useCaseKey = "muesli.onboarding.useCase"
@@ -42,14 +45,38 @@ final class DictationCoordinator {
 
     private let store: SharedStore
     private let eventBus: any CrossProcessEventStreaming
+    /// This process launch. Every request the app works on is stamped with it, and the heartbeat proves it is alive.
+    @ObservationIgnored private let boot: AppBootIdentity
+    @ObservationIgnored private let readinessPublisher: AppReadinessPublisher
+    /// When the current model load began, and why the last one failed, for the readiness record.
+    @ObservationIgnored private var modelLoadStartedAt: Date?
+    @ObservationIgnored private var modelFailure: ReadinessModelFailure?
+    /// The readiness trip the keyboard sent the user on, while it lasts. Drives the Preparing screen.
+    private(set) var prepareTrip: PrepareTrip?
+    @ObservationIgnored private var notificationsAllowedForPrepare = false
     private let voiceNoteCheckpointStore: VoiceNoteCheckpointStore
     private let engine = FluidAudioTranscriptionEngine()
     private let recorder = AudioRecorder()
     private var meetingRecorder: StreamingMeetingRecorder?
     private var realtimeDictationRecorder: StreamingMeetingRecorder?
     private var realtimeDictationBufferPipe: RealtimeAudioBufferPipe?
-    private var realtimeEngineSessionID: UUID?
-    private var realtimeDictationProcessingTask: Task<Void, Never>?
+    /// Resolves to whether the streaming session started; a preview that cannot load never fails the dictation.
+    private var realtimeDictationProcessingTask: Task<Bool, Never>?
+    /// The engine streaming the current dictation: the selected model when it streams, else the preview engine.
+    private var realtimeDictationEngine: FluidAudioTranscriptionEngine?
+    private var realtimeDictationStreamIsFromFinalModel = true
+    /// Stamps each stream so callbacks and the start path of an abandoned one can tell they are stale.
+    private var realtimeStreamGeneration = StreamGeneration()
+    /// True once the current stream's engine session is open; false while its model is still loading.
+    private var isRealtimeDictationSessionReady = false
+    /// The latest stream task, so the next one starts only after the previous one has finished with the engine.
+    private var lastRealtimeDictationTask: Task<Bool, Never>?
+    /// Parakeet Realtime EOU beside a non-streaming selected model, so keyboard dictation shows live words.
+    private let livePreviewEngine = FluidAudioTranscriptionEngine()
+    private var livePreviewResidency = LivePreviewResidency()
+    private(set) var isLivePreviewModelDownloading = false
+    private(set) var livePreviewDownloadProgress: Double?
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private var realtimeDictationChunksDirectory: URL?
     private var isRealtimeDictationSessionActive = false
     private var realtimeDictationCommittedText = ""
@@ -72,6 +99,7 @@ final class DictationCoordinator {
     @ObservationIgnored private var startupLiveActivityCleanupTask: Task<Void, Never>?
     private var modelPreparationTask: Task<Void, Never>?
     private var modelPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private let modelPrewarmHistory = ModelPrewarmHistoryStore()
     private var meteringTask: Task<Void, Never>?
     @ObservationIgnored private var liveActivityMeterTask: Task<Void, Never>?
     @ObservationIgnored private var liveActivityMeterGeneration = UUID()
@@ -84,8 +112,12 @@ final class DictationCoordinator {
     private var keyboardSessionRetryTask: Task<Void, Never>?
     private var keyboardSessionRetryAttempt = 0
     private var keyboardWaveformLevelThrottle = MuesliWaveformLevelThrottle()
+    private var keyboardRuntimeStatusPublishPolicy = KeyboardRuntimeStatusPublishPolicy()
+    @ObservationIgnored private let voiceRewriteService = VoiceRewriteService { system, user in
+        try await MeetingSummaryClient.completeForQuill(system: system, user: user)
+    }
     private let keyboardRuntimeStatusQueue = DispatchQueue(
-        label: "com.phequals7.muesli.keyboard-runtime-status",
+        label: "com.samuelreed.muesli.keyboard-runtime-status",
         qos: .utility
     )
     private var persistentKeyboardSessionRequestIDs = Set<UUID>()
@@ -113,11 +145,16 @@ final class DictationCoordinator {
     private var meetingLifecycleRunner: MeetingLifecycleRunner?
     private var voiceNoteLifecycleState = VoiceNoteLifecycleState()
     private var voiceNoteLifecycleRunner: VoiceNoteLifecycleRunner?
-    private let meetingVadQueue = DispatchQueue(label: "com.phequals7.muesli.meeting-vad")
+    private let meetingVadQueue = DispatchQueue(label: "com.samuelreed.muesli.meeting-vad")
     private var transcriptionBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     nonisolated(unsafe) private var audioRouteObserver: NSObjectProtocol?
     nonisolated(unsafe) private var audioInterruptionObserver: NSObjectProtocol?
     nonisolated(unsafe) private var mediaServicesResetObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenLockObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenUnlockObserver: NSObjectProtocol?
+    private var keyboardIdleShutoffTask: Task<Void, Never>?
+    /// Set when the screen locks mid-dictation, so the mic goes off as soon as that request is over.
+    private var keyboardMicOffWhenIdle = false
 
     private var activeRequest: DictationRequest?
     private var activeSession: RecordingSession?
@@ -133,7 +170,30 @@ final class DictationCoordinator {
         #if DEBUG
         guard !Self.shouldSkipModelPrewarmForTesting() else { return false }
         #endif
-        return hasCompletedOnboarding && !isSelectedModelDownloadSuppressed
+        guard hasCompletedOnboarding, !isSelectedModelDownloadSuppressed else { return false }
+        // The splash only waits for work that is happening or about to. When opening the app no longer warms the
+        // model, there is nothing to wait for.
+        if isModelPrewarmInProgress || modelPreparation.isPreparing { return true }
+        switch prewarmDecision(for: .launchScreen, loadInFlight: false) {
+        case .load, .download: return true
+        case .skip: return false
+        }
+    }
+
+    private func prewarmDecision(
+        for trigger: ModelPrewarmPolicy.Trigger,
+        loadInFlight: Bool
+    ) -> ModelPrewarmPolicy.Decision {
+        let model = selectedTranscriptionModel
+        return ModelPrewarmPolicy.decide(
+            trigger: trigger,
+            isDownloaded: model.isDownloaded,
+            isLoaded: modelPreparation.isReady,
+            loadInFlight: loadInFlight,
+            history: modelPrewarmHistory.history(for: model.rawValue),
+            stamp: boot.stamp.loadKey,
+            now: Date()
+        )
     }
     private var isKeyboardHotMicEngineReady: Bool {
         isKeyboardSessionArmed && keyboardSessionKeeper.canAcceptStartCommand
@@ -184,6 +244,8 @@ final class DictationCoordinator {
             preparationTask?.cancel()
             modelPrewarmTask?.cancel()
             modelPrewarmTask = nil
+            modelPrewarmHistory.reset(modelID: oldValue.rawValue)
+            modelPrewarmHistory.reset(modelID: selectedTranscriptionModel.rawValue)
             modelPreparation = ModelPreparationState(
                 status: "\(selectedTranscriptionModel.shortName) is not downloaded",
                 detail: selectedTranscriptionModel.detail
@@ -194,9 +256,15 @@ final class DictationCoordinator {
             )
             publishKeyboardModelCatalog()
             automaticallyPrepareSelectedModelIfNeeded()
+            if selectedTranscriptionModel.supportsRealtimeStreaming {
+                // One engine now streams and transcribes; the dedicated preview copy is redundant.
+                releaseDedicatedLivePreviewEngine()
+            }
         }
     }
-    var modelPreparation = ModelPreparationState()
+    var modelPreparation = ModelPreparationState() {
+        didSet { modelPreparationDidChange(from: oldValue) }
+    }
     private(set) var downloadedTranscriptionModels = Set(LocalTranscriptionModel.allCases.filter { $0.isDownloaded })
 
     #if DEBUG
@@ -397,9 +465,12 @@ final class DictationCoordinator {
             fixtureStore = SharedStore(containerURL: directory, eventPoster: eventBus)
         }
         #endif
-        let store = fixtureStore ?? SharedStore(eventPoster: eventBus)
+        let boot = AppBootIdentity.startNow()
+        let store = (fixtureStore ?? SharedStore(eventPoster: eventBus)).owned(by: boot.id)
         self.store = store
         self.eventBus = eventBus
+        self.boot = boot
+        readinessPublisher = AppReadinessPublisher(store: store, boot: boot)
         voiceNoteCheckpointStore = VoiceNoteCheckpointStore(store: store)
         ModelBackgroundDownloadService.shared.delegate = self
 
@@ -450,6 +521,27 @@ final class DictationCoordinator {
                 )
             }
         }
+        screenLockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleScreenLocked() }
+        }
+        screenUnlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.keyboardMicOffWhenIdle = false }
+        }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleLivePreviewMemoryWarning() }
+        }
         mediaServicesResetObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: AVAudioSession.sharedInstance(),
@@ -493,8 +585,13 @@ final class DictationCoordinator {
                 self?.handleVoiceNoteWriterFailure(failure)
             }
         }
+        // This boot is published before anything else runs, so the keyboard never reads an older boot's record as
+        // live, and the reconcile below judges requests against a record that already names this process.
+        readinessPublisher.start(model: currentReadinessModelState(), mic: currentReadinessMicState())
+        reconcileAbandonedRequests(reason: "launch")
         startSharedEventObservation()
         publishKeyboardModelCatalog()
+        publishKeyboardTypingSettings()
         processPendingKeyboardModelSelection()
         MeetingLiveActivityActionDispatcher.register { [weak self] sessionID in
             guard let self else { return .unavailable }
@@ -519,19 +616,27 @@ final class DictationCoordinator {
         refreshAudioInputRoute()
         if !isConfiguringForUITesting {
             refreshHistory()
-            recoverLongVoiceNotesIfNeeded()
+            recoverLongVoiceNotesIfNeeded(includeKeyboardOrphans: true)
         }
         startupLiveActivityCleanupTask = Task {
             await liveActivityController.endAllActivities(
                 detail: "Recovered from interrupted session"
             )
         }
-        prewarmModelIfNeeded(reason: "launch")
-        Task { await keyboardMicActivity.removeOrphanedActivities() }
+        // A load the last boot never finished is a strike, so a launch loop backs off instead of retrying forever.
+        if modelPrewarmHistory.recoverInterruptedLoad(
+            modelID: selectedTranscriptionModel.rawValue, currentBoot: boot.id, now: Date()
+        ) {
+            KeyboardDiagnosticsLog.record("model.loadInterrupted", ["model": selectedTranscriptionModel.rawValue])
+            publishReadiness()
+        }
+        prewarmModelIfNeeded(.launch)
+        Task { await keyboardMicActivity.removeOrphanedActivities(liveSessionID: nil) }
         // A saved preference is not a request to activate the microphone at launch.
     }
 
     deinit {
+        readinessPublisher.stop()
         sharedEventObservationTask?.cancel()
         longVoiceNoteRecoveryTask?.cancel()
         if let audioRouteObserver {
@@ -542,6 +647,15 @@ final class DictationCoordinator {
         }
         if let mediaServicesResetObserver {
             NotificationCenter.default.removeObserver(mediaServicesResetObserver)
+        }
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+        if let screenLockObserver {
+            NotificationCenter.default.removeObserver(screenLockObserver)
+        }
+        if let screenUnlockObserver {
+            NotificationCenter.default.removeObserver(screenUnlockObserver)
         }
         if let iCloudRemoteChangesObserver {
             NotificationCenter.default.removeObserver(iCloudRemoteChangesObserver)
@@ -562,8 +676,71 @@ final class DictationCoordinator {
     }
 
     private func transitionKeyboardSession(_ event: KeyboardSessionEvent) {
+        // The session id is gone after `.micStopped`, so name the activity before reducing.
+        let sessionID = keyboardMicSession.id
         keyboardSessionState = KeyboardSessionReducer.reduce(keyboardSessionState, event: event)
         publishKeyboardModelCatalog()
+        publishReadiness()
+        if let sessionID, KeyboardMicActivityPolicy.endsActivity(after: event) {
+            Task { await keyboardMicActivity.end(sessionID: sessionID) }
+        }
+        applyKeyboardMicAutoOff()
+    }
+
+    /// Keeps the idle timer and any screen-lock request in step with the session. A hot mic costs battery.
+    private func applyKeyboardMicAutoOff() {
+        if keyboardMicOffWhenIdle {
+            switch KeyboardMicAutoOff.screenOffAction(for: keyboardSessionState) {
+            case .turnOffWhenIdle:
+                break
+            case .turnOffNow:
+                keyboardMicOffWhenIdle = false
+                turnOffKeyboardMicSoon(reason: "screen_locked")
+            case .ignore:
+                keyboardMicOffWhenIdle = false
+            }
+        }
+        let delay = KeyboardMicAutoOff.idleDelay(
+            for: keyboardSessionState,
+            minutes: MuesliPreferences.keyboardMicAutoOffMinutes
+        )
+        guard let delay else {
+            keyboardIdleShutoffTask?.cancel()
+            keyboardIdleShutoffTask = nil
+            return
+        }
+        guard keyboardIdleShutoffTask == nil else { return }
+        keyboardIdleShutoffTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.keyboardIdleShutoffTask = nil
+            guard self.keyboardSessionState.phase == .ready else { return }
+            self.turnOffKeyboardMicSoon(reason: "idle")
+        }
+    }
+
+    private func turnOffKeyboardMicSoon(reason: String) {
+        KeyboardDiagnosticsLog.record("keyboard.autoOff", ["reason": reason])
+        let sessionID = keyboardMicSession.id
+        Task { await turnOffKeyboardMic(sessionID: sessionID) }
+    }
+
+    private func handleScreenLocked() {
+        switch KeyboardMicAutoOff.screenOffAction(for: keyboardSessionState) {
+        case .turnOffNow:
+            turnOffKeyboardMicSoon(reason: "screen_locked")
+        case .turnOffWhenIdle:
+            keyboardMicOffWhenIdle = true
+        case .ignore:
+            break
+        }
+    }
+
+    func setKeyboardMicAutoOffMinutes(_ minutes: Int) {
+        UserDefaults.standard.set(KeyboardMicAutoOff.resolved(minutes: minutes), forKey: MuesliPreferences.keyboardMicAutoOffMinutesKey)
+        keyboardIdleShutoffTask?.cancel()
+        keyboardIdleShutoffTask = nil
+        applyKeyboardMicAutoOff()
     }
 
     @discardableResult
@@ -1103,11 +1280,11 @@ final class DictationCoordinator {
         stopRecording(requestID: requestID)
     }
 
-    func recoverLongVoiceNotesIfNeeded() {
+    func recoverLongVoiceNotesIfNeeded(includeKeyboardOrphans: Bool = false) {
         guard longVoiceNoteRecoveryTask == nil else { return }
         longVoiceNoteRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await recoverLongVoiceNotesOnLaunch()
+            await recoverLongVoiceNotesOnLaunch(includeKeyboardOrphans: includeKeyboardOrphans)
             longVoiceNoteRecoveryTask = nil
         }
     }
@@ -1127,7 +1304,10 @@ final class DictationCoordinator {
         settingsNavigationRequestID = UUID()
     }
 
-    private func recoverLongVoiceNotesOnLaunch() async {
+    /// `includeKeyboardOrphans` is true only at launch, when no dictation of this boot can be in progress: any
+    /// keyboard dictation still recording or transcribing then belongs to a boot that is gone, and its audio is
+    /// kept for retry instead of being lost.
+    private func recoverLongVoiceNotesOnLaunch(includeKeyboardOrphans: Bool = false) async {
         let inventoryResult = VoiceNoteRecoveryInventory.load {
             try store.recordingSessions()
         }
@@ -1164,9 +1344,12 @@ final class DictationCoordinator {
             }
             let isCheckpointArmedRecording = original.phase == .recording
                 && original.longFormThresholdSeconds != nil
+            let isOrphanedKeyboardDictation = includeKeyboardOrphans
+                && original.kind == .keyboardDictation
+                && [.recording, .transcriptionQueued, .transcribing].contains(original.phase)
             // Imported and stopped quick notes also own protected audio. Recover them
             // without changing their destination or presenting the long-form UI.
-            guard original.isLongForm || isCheckpointArmedRecording
+            guard original.isLongForm || isCheckpointArmedRecording || isOrphanedKeyboardDictation
                     || original.protectedAudioUntilTranscriptCompletes else { continue }
             guard [.recording, .transcriptionQueued, .transcribing, .failed].contains(original.phase),
                   voiceNoteLifecycleRunner?.sessionID != original.id,
@@ -1174,7 +1357,7 @@ final class DictationCoordinator {
             else { continue }
 
             var session = original
-            if isCheckpointArmedRecording {
+            if isCheckpointArmedRecording || isOrphanedKeyboardDictation {
                 session.isLongForm = true
                 session.longFormActivatedAt = session.longFormActivatedAt ?? .now
             }
@@ -1354,6 +1537,15 @@ final class DictationCoordinator {
             copyPendingDictationIfActive()
             return
         }
+        if url.scheme == MuesliAppConstants.urlScheme, url.host == MuesliAppConstants.prepareHost {
+            beginPrepareTrip()
+            return
+        }
+        // "Open Muesli" from a stalled keyboard needs nothing but the app in front.
+        if url.scheme == MuesliAppConstants.urlScheme, url.host == MuesliAppConstants.openHost {
+            reconcileAbandonedRequests(reason: "open")
+            return
+        }
         #if DEBUG
         if handleDebugURL(url) {
             return
@@ -1396,7 +1588,7 @@ final class DictationCoordinator {
                 phase: .cancelled,
                 message: "Cancelled"
             )
-            cancelRecording(requestID: requestID)
+            cancelRecording(requestID: requestID, source: .keyboardCommand)
             return
         }
         if action == MuesliAppConstants.stopAction {
@@ -1747,7 +1939,7 @@ final class DictationCoordinator {
 
     private static func shouldSkipModelPrewarmForTesting() -> Bool {
         shouldConfigureForUITestingFromLaunchArguments()
-            || (Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev"
+            || (Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev"
                 && ProcessInfo.processInfo.arguments.contains("--muesli-validate-models"))
             || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
@@ -2610,7 +2802,7 @@ final class DictationCoordinator {
         guard let request = activeRequest else { return }
         let source = isKeyboardHandoffActive ? "keyboard" : "app"
         MuesliHaptics.dictationStop()
-        cancelRecording(requestID: request.id)
+        cancelRecording(requestID: request.id, source: .appUser)
         AppTelemetry.signal("dictation_cancelled", parameters: ["source": source])
     }
 
@@ -3783,15 +3975,26 @@ final class DictationCoordinator {
         }
     }
 
+    /// Foreground check: no keyboard mic session means no keyboard mic Island, whatever ended it
+    /// (iOS can drop the session while the app is suspended, and an activity outlives its app). Cards that are
+    /// stale, from another session, or not allowed by the switches go too, even while the session is live.
+    func reconcileKeyboardMicActivity() {
+        let liveSessionID = isKeyboardMicOn || isKeyboardSessionArmed ? keyboardMicSession.id : nil
+        // A capture that took the mic from the session also resumes it afterwards: leave that Island alone.
+        // A card the switches do not allow is never worth keeping, so that case sweeps regardless.
+        let captureInFlight = isRecording || hasMeetingRecordingInProgress || activeRequest != nil
+        if liveSessionID == nil, captureInFlight, keyboardMicActivity.cardsAllowed { return }
+        Task { await keyboardMicActivity.removeOrphanedActivities(liveSessionID: liveSessionID) }
+    }
+
     func applyLiveActivityPreferences() {
         Task {
             await liveActivityController.endDisabledActivities()
-            if let sessionID = keyboardMicSession.id {
-                if MuesliPreferences.liveActivitiesForDictationsEnabled, isKeyboardMicOn {
-                    keyboardMicActivity.start(sessionID: sessionID, isRecording: isRecording)
-                } else {
-                    await keyboardMicActivity.end(sessionID: sessionID)
-                }
+            let sessionID = keyboardMicSession.id
+            // Ends every keyboard mic card first when a switch is off; a card that is allowed is started below.
+            await keyboardMicActivity.removeOrphanedActivities(liveSessionID: isKeyboardMicOn ? sessionID : nil)
+            if let sessionID, isKeyboardMicOn {
+                keyboardMicActivity.start(sessionID: sessionID, isRecording: isRecording)
             }
         }
     }
@@ -3958,6 +4161,40 @@ final class DictationCoordinator {
         }
     }
 
+    func setKeyboardAutocorrectEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: MuesliPreferences.keyboardAutocorrectKey)
+        publishKeyboardTypingSettings()
+    }
+
+    func setKeyboardLiveTypingEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: MuesliPreferences.keyboardLiveTypingKey)
+        publishKeyboardTypingSettings()
+    }
+
+    func setKeyboardLayout(_ layout: KeyboardLayout) {
+        UserDefaults.standard.set(layout.rawValue, forKey: MuesliPreferences.keyboardLayoutKey)
+        publishKeyboardTypingSettings()
+    }
+
+    func setKeyboardDictatePanelWhileRecording(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: MuesliPreferences.keyboardDictatePanelWhileRecordingKey)
+        publishKeyboardTypingSettings()
+    }
+
+    /// Hands the keyboard its typing settings. Without Full Access the keyboard cannot read them and
+    /// autocorrect and live typing stay on, the layout stays Full and the Type page stays up while recording,
+    /// their defaults.
+    private func publishKeyboardTypingSettings() {
+        try? store.saveKeyboardTypingSettings(
+            KeyboardTypingSettings(
+                autocorrect: MuesliPreferences.keyboardAutocorrectEnabled,
+                liveTyping: MuesliPreferences.keyboardLiveTypingEnabled,
+                layout: MuesliPreferences.keyboardLayout,
+                showsDictatePanelWhileRecording: MuesliPreferences.keyboardDictatePanelWhileRecordingEnabled
+            )
+        )
+    }
+
     func setKeyboardSessionModeEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: MuesliPreferences.keyboardSessionModeKey)
         KeyboardDiagnosticsLog.record("keyboard.persistencePreferenceChanged", ["enabled": String(enabled)])
@@ -4004,7 +4241,7 @@ final class DictationCoordinator {
               !isRecording, !hasMeetingRecordingInProgress else { return }
         let sessionID = beginKeyboardMicSession()
         guard !isKeyboardSessionArmed else {
-            prewarmModelIfNeeded(reason: "keyboard_session")
+            prewarmModelIfNeeded(.keyboardSession)
             if !isRecording, !hasMeetingRecordingInProgress, activeRequest == nil {
                 _ = await ensureKeyboardSessionKeeperRunning(publishReady: true)
             }
@@ -4032,7 +4269,7 @@ final class DictationCoordinator {
             keyboardSessionRetryTask?.cancel()
             keyboardSessionRetryTask = nil
             keyboardSessionRetryAttempt = 0
-            prewarmModelIfNeeded(reason: "keyboard_session")
+            prewarmModelIfNeeded(.keyboardSession)
             transitionKeyboardSession(.startSucceeded)
             saveKeyboardRuntimeStatus(
                 isActive: true,
@@ -4233,6 +4470,12 @@ final class DictationCoordinator {
             modelPrewarmTask = nil
             await engine.unloadModel(model)
         }
+        // Removed files are a fresh start: the next download is the first load again.
+        modelPrewarmHistory.reset(modelID: model.rawValue)
+
+        if model == .parakeetRealtimeEou120m {
+            releaseDedicatedLivePreviewEngine()
+        }
 
         try await Task.detached(priority: .userInitiated) {
             try ModelBackgroundDownloadService.removeDownloadedModel(model)
@@ -4273,6 +4516,9 @@ final class DictationCoordinator {
         guard !modelPreparation.isPreparing, !modelPreparation.isReady else { return }
 
         let model = selectedTranscriptionModel
+        // Everything but the automatic warm-up is somebody asking: onboarding, a Retry, a new selection, the
+        // keyboard's prepare trip. A load like that is never refused by the automatic wait, and a success clears it.
+        let userInitiated = !reason.hasPrefix("prewarm_")
         modelPreparationTask?.cancel()
         modelPreparation = ModelPreparationState(
             phase: model.isDownloaded ? .preparing : .downloading,
@@ -4301,14 +4547,18 @@ final class DictationCoordinator {
                     }
                     return
                 }
+                let loadStart = SuspendingClock.now
+                await MainActor.run { coordinator.loadWillStart(model) }
                 try await engine.prepare { progress, status in
                     Task { @MainActor in
                         coordinator.applyModelPreparationProgress(progress, status: status, model: model)
                     }
                 }
+                let loadSeconds = (SuspendingClock.now - loadStart).totalSeconds
 
                 await MainActor.run {
                     guard coordinator.selectedTranscriptionModel == model else { return }
+                    coordinator.loadDidFinish(model, seconds: loadSeconds, userInitiated: userInitiated)
                     coordinator.modelPreparationTask = nil
                     coordinator.modelPreparation = ModelPreparationState(
                         phase: .ready,
@@ -4321,12 +4571,14 @@ final class DictationCoordinator {
                 }
             } catch is CancellationError {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     if coordinator.selectedTranscriptionModel == model {
                         coordinator.modelPreparationTask = nil
                     }
                 }
             } catch {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     guard coordinator.selectedTranscriptionModel == model else { return }
                     coordinator.modelPreparationTask = nil
                     coordinator.modelPreparation = ModelPreparationState.failed(error)
@@ -4342,14 +4594,247 @@ final class DictationCoordinator {
         }
     }
 
+    // MARK: Readiness
+
+    private func loadWillStart(_ model: LocalTranscriptionModel) {
+        modelPrewarmHistory.markLoadStarted(modelID: model.rawValue, boot: boot.id, now: Date(), stamp: boot.stamp.loadKey)
+    }
+
+    private func loadDidFinish(_ model: LocalTranscriptionModel, seconds: TimeInterval, userInitiated: Bool) {
+        modelPrewarmHistory.recordLoad(
+            modelID: model.rawValue, seconds: seconds, now: Date(), stamp: boot.stamp.loadKey, userInitiated: userInitiated
+        )
+    }
+
+    private func loadDidEnd(_ model: LocalTranscriptionModel) {
+        modelPrewarmHistory.markLoadFinished(modelID: model.rawValue)
+    }
+
+    private func modelPreparationDidChange(from old: ModelPreparationState) {
+        if modelPreparation.phase != old.phase {
+            switch modelPreparation.phase {
+            case .preparing:
+                modelLoadStartedAt = Date()
+                modelFailure = nil
+            case .downloading:
+                modelFailure = nil
+            case .failed:
+                modelFailure = old.phase == .downloading ? .downloadFailed : .loadFailed
+            case .idle, .ready:
+                break
+            }
+        }
+        publishReadiness()
+        advancePrepareTrip()
+    }
+
+    /// What the speech model is doing, as the keyboard should hear it.
+    func currentReadinessModelState() -> ReadinessModelState {
+        let model = selectedTranscriptionModel
+        let phase = modelPreparation.phase.kind
+        // Only an idle model needs the disk and the history; a model in motion is described by its progress.
+        let isIdle = phase == .idle
+        return ModelReadinessResolver.resolve(
+            phase: phase,
+            progress: modelPreparation.progress,
+            loadStartedAt: modelLoadStartedAt,
+            failure: modelFailure,
+            isDownloaded: isIdle ? model.isDownloaded : true,
+            history: isIdle ? modelPrewarmHistory.history(for: model.rawValue) : ModelPrewarmHistory(modelID: model.rawValue),
+            stamp: boot.stamp.loadKey,
+            now: Date()
+        )
+    }
+
+    /// The mic session as the keyboard needs it: ready means a start command will be taken.
+    private func currentReadinessMicState() -> ReadinessMicState {
+        if isRecording { return .recording }
+        // Ready needs a registered mic session as well as a running engine: the engine alone is not a session
+        // the keyboard can start into.
+        if isKeyboardMicOn, isKeyboardHotMicEngineReady { return .ready }
+        if keyboardSessionState.phase == .arming { return .starting }
+        return .off
+    }
+
+    private func publishReadiness() {
+        readinessPublisher.update(model: currentReadinessModelState(), mic: currentReadinessMicState())
+    }
+
+    /// Ends any request whose owner is not this boot, before the keyboard can read it as live. A keyboard that
+    /// asked a moment ago and an app that is still launching are not abandoned: the start is young, and the
+    /// URL that launched this boot is about to adopt it. Recoverable audio is not touched here: it is kept for
+    /// retry by `recoverLongVoiceNotesOnLaunch`, whatever happens to the handoff row.
+    func reconcileAbandonedRequests(reason: String) {
+        if let status = try? store.keyboardRuntimeStatus(),
+           status.activeRequestID != nil || status.phase != .idle {
+            // The last boot's runtime status named a request. This boot has not published one.
+            if reason == "launch" { try? store.clearKeyboardRuntimeStatus() }
+        }
+        guard let state = try? store.keyboardHandoffState(), let requestID = state.requestID else { return }
+        let liveness = AppLiveness(liveBootID: boot.id, recordedBootID: boot.id, heartbeatAge: 0)
+        let verdict = RequestOwnershipPolicy.evaluate(
+            phase: state.phase.kind, owner: state.ownerBootID, updatedAt: state.updatedAt, liveness: liveness, now: Date()
+        )
+        // A request this boot owns but holds nothing for (no request in memory, no recorder starting) is a zombie:
+        // it can only be left over from a lifecycle that ended without saying so. Only judged when the user is
+        // here, never mid-start.
+        let isUserHere = reason == "open" || reason == "prepare"
+        let ownerless = isUserHere && state.ownerBootID == boot.id && activeRequest?.id != requestID
+            && !recordingStartupInProgress && !isRecording
+            && [.recordingStarted, .stopAcknowledged, .audioSaved, .transcribingStarted].contains(state.phase)
+        // This boot is the live app, so a keyboard start older than its bound that nobody adopted reads as "stalled".
+        // At launch and on a visit, this boot is the one that would have adopted it, and it did not.
+        let unadoptedAndOld: Bool = {
+            guard case .stalled = verdict else { return false }
+            return state.ownerBootID == nil && [.startRequested, .stopRequested, .cancelRequested].contains(state.phase)
+        }()
+        let why: AbandonReason
+        if case let .abandoned(found) = verdict {
+            why = found
+        } else if unadoptedAndOld {
+            why = .ownerLost
+        } else if ownerless {
+            why = .ownerLost
+        } else {
+            return
+        }
+        guard (try? store.abandonRequest(requestID, expectedOwner: state.ownerBootID, reason: why)) == true else { return }
+        var detail = [
+            "request": String(requestID.uuidString.prefix(8).lowercased()),
+            "reason": why.rawValue,
+            "phase": state.phase.rawValue,
+            "trigger": reason,
+        ]
+        if let owner = state.ownerBootID { detail["boot"] = owner.uuidString }
+        KeyboardDiagnosticsLog.record("request.abandoned", detail)
+    }
+
+    // MARK: The prepare trip
+
+    /// The keyboard sent the user here because dictation is not ready. Load the model now, as a user's request
+    /// (the automatic wait does not apply), and keep the process alive while it loads.
+    func beginPrepareTrip() {
+        guard hasCompletedOnboarding else { return }
+        reconcileAbandonedRequests(reason: "prepare")
+        prepareTrip = PrepareTrip(id: UUID(), startedAt: Date())
+        KeyboardDiagnosticsLog.record("prepare.started", ["model_state": currentReadinessModelState().code])
+        refreshNotificationPermission()
+        startUserRequestedModelLoad()
+        // Arming the mic session first is what lets iOS keep the app running if the user swipes back while the
+        // model compiles; without it the load stops with the app and the keyboard shows Open Muesli again.
+        if MuesliPreferences.keyboardSessionModeEnabled, !isTestHost {
+            Task { await startKeyboardSessionMode() }
+        }
+        advancePrepareTrip()
+    }
+
+    /// A test host must not open a real mic engine: the simulator's audio server can time out in
+    /// `engine.inputNode` and CoreAudio aborts the process.
+    private var isTestHost: Bool {
+        #if DEBUG
+        Self.shouldSkipModelPrewarmForTesting()
+        #else
+        false
+        #endif
+    }
+
+    private func startUserRequestedModelLoad() {
+        #if DEBUG
+        guard !Self.shouldSkipModelPrewarmForTesting() else { return }
+        #endif
+        guard !isSelectedModelDownloadSuppressed else { return }
+        let inFlight = modelPrewarmTask != nil || modelPreparationTask != nil || modelPreparation.isPreparing
+        switch prewarmDecision(for: .userRequested, loadInFlight: inFlight) {
+        case .skip:
+            return
+        case .download, .load:
+            prepareSelectedModel(reason: "keyboard_prepare")
+        }
+    }
+
+    /// The Retry or Download button on the Preparing screen.
+    func retryPrepareTrip() {
+        guard prepareTrip != nil else { return }
+        UserDefaults.standard.removeObject(forKey: MuesliPreferences.manuallyRemovedTranscriptionModelKey)
+        prepareTrip = PrepareTrip(id: UUID(), startedAt: Date(), hostAppName: prepareTrip?.hostAppName)
+        modelFailure = nil
+        if modelPreparation.phase == .failed { modelPreparation = ModelPreparationState() }
+        startUserRequestedModelLoad()
+        advancePrepareTrip()
+    }
+
+    func dismissPrepareTrip() {
+        prepareTrip = nil
+    }
+
+    /// Called when the app goes to the background: a finished trip has said its piece.
+    func prepareTripDidEnterBackground() {
+        if prepareTrip?.isFinished == true { prepareTrip = nil }
+        refreshNotificationPermission()
+    }
+
+    var prepareTripPresentation: PrepareTripPresentation? {
+        prepareTrip.map { PrepareTripPresentation.make(trip: $0, model: currentReadinessModelState(), now: Date()) }
+    }
+
+    private func advancePrepareTrip() {
+        guard var trip = prepareTrip else { return }
+        let wasFinished = trip.isFinished
+        let effect = trip.apply(
+            model: currentReadinessModelState(),
+            now: Date(),
+            isAppActive: UIApplication.shared.applicationState == .active,
+            notificationsAllowed: notificationsAllowedForPrepare
+        )
+        guard trip != prepareTrip else { return }
+        prepareTrip = trip
+        if trip.isFinished, !wasFinished {
+            KeyboardDiagnosticsLog.record("prepare.finished", [
+                "trip_outcome": Self.prepareOutcomeCode(trip.outcome),
+                "elapsed_ms": String(Int(Date().timeIntervalSince(trip.startedAt) * 1_000)),
+            ])
+        }
+        if effect == .notifyReady { postPrepareReadyNotification() }
+    }
+
+    private static func prepareOutcomeCode(_ outcome: PrepareTrip.Outcome) -> String {
+        switch outcome {
+        case .working: "working"
+        case .needsDownload: "needsDownload"
+        case .ready: "ready"
+        case .failed: "failed"
+        }
+    }
+
+    /// Only checks. Muesli asks for notification permission in the Action Button setup and nowhere else, and the
+    /// prepare trip does not add a prompt: without it the user simply swipes back when they are ready.
+    private func refreshNotificationPermission() {
+        Task { @MainActor [weak self] in
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            self?.notificationsAllowedForPrepare = settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+        }
+    }
+
+    private func postPrepareReadyNotification() {
+        Task {
+            let content = UNMutableNotificationContent()
+            content.title = "Muesli is ready"
+            content.body = "Switch back to your app and tap Record."
+            try? await UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: "muesli.prepare.ready", content: content, trigger: nil)
+            )
+        }
+    }
+
     /// Called before presenting a recording surface. Failed setup waits for an
     /// explicit retry; deleting a model must never silently download it again.
     func ensureModelReadyForRecording() {
         guard modelPreparation.phase == .idle else { return }
-        prewarmModelIfNeeded(reason: "recording_surface")
+        prewarmModelIfNeeded(.recordingStart)
     }
 
-    func prewarmModelIfNeeded(reason: String) {
+    func prewarmModelIfNeeded(_ trigger: ModelPrewarmPolicy.Trigger) {
         guard !isRemovingTranscriptionModel else { return }
         #if DEBUG
         guard !Self.shouldSkipModelPrewarmForTesting() else { return }
@@ -4361,9 +4846,18 @@ final class DictationCoordinator {
         guard !isRecording, !hasMeetingRecordingInProgress else { return }
 
         let model = selectedTranscriptionModel
-        guard ModelPreparationPolicy.action(isDownloaded: model.isDownloaded) == .warmDownloadedModel else {
+        let reason = trigger.rawValue
+        switch prewarmDecision(for: trigger, loadInFlight: false) {
+        case .skip(let skipReason):
+            if skipReason == .backingOff {
+                KeyboardDiagnosticsLog.record("model.prewarm.backingOff", ["trigger": reason, "model": model.rawValue])
+            }
+            return
+        case .download:
             prepareSelectedModel(reason: "prewarm_\(reason)")
             return
+        case .load:
+            break
         }
         let coordinator = self
         modelPrewarmTask = Task { [engine, model] in
@@ -4398,15 +4892,21 @@ final class DictationCoordinator {
                     "model_prewarm_started",
                     parameters: ["engine": model.engineIdentifier, "reason": reason]
                 )
+                // SuspendingClock stops while the app is suspended, so a load that straddles a backgrounding is not
+                // mistaken for a slow one.
+                let loadStart = SuspendingClock.now
+                await MainActor.run { coordinator.loadWillStart(model) }
                 try await engine.prepare { progress, status in
                     Task { @MainActor in
                         coordinator.applyModelPreparationProgress(progress, status: status, model: model)
                     }
                 }
+                let loadSeconds = (SuspendingClock.now - loadStart).totalSeconds
 
                 await MainActor.run {
                     guard coordinator.selectedTranscriptionModel == model else { return }
                     coordinator.modelPrewarmTask = nil
+                    coordinator.loadDidFinish(model, seconds: loadSeconds, userInitiated: false)
                     coordinator.modelPreparation = ModelPreparationState(
                         phase: .ready,
                         progress: 1,
@@ -4420,15 +4920,23 @@ final class DictationCoordinator {
                 }
             } catch is CancellationError {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     if coordinator.selectedTranscriptionModel == model {
                         coordinator.modelPrewarmTask = nil
                     }
                 }
             } catch {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     guard coordinator.selectedTranscriptionModel == model else { return }
                     coordinator.modelPrewarmTask = nil
-                    coordinator.modelPreparation = ModelPreparationState.failed(error)
+                    coordinator.modelPrewarmHistory.recordFailure(modelID: model.rawValue, now: Date(), stamp: coordinator.boot.stamp.loadKey)
+                    coordinator.modelPreparation = ModelPreparationState(
+                        phase: .failed,
+                        progress: nil,
+                        status: "Warmup paused",
+                        detail: "Muesli will try again when you record"
+                    )
                     AppTelemetry.failure(
                         "model_prewarm_failed",
                         domain: .model,
@@ -4555,7 +5063,7 @@ final class DictationCoordinator {
                 "use_case": selectedUseCase.rawValue
             ]
         )
-        prewarmModelIfNeeded(reason: "onboarding_completed")
+        prewarmModelIfNeeded(.onboardingCompleted)
     }
 
     private func applyModelPreparationProgress(
@@ -4567,7 +5075,7 @@ final class DictationCoordinator {
         let normalizedProgress = min(max(progress, 0), 1)
         let detail = status ?? "\(Int((normalizedProgress * 100).rounded()))% complete"
         let phase: ModelPreparationPhase = model.isDownloaded
-            ? .preparing : ModelPreparationState.progressPhase(status: detail)
+            ? .preparing : ModelPreparationPolicy.phase(forProgressDetail: detail)
 
         modelPreparation = ModelPreparationState(
             phase: phase,
@@ -4594,14 +5102,18 @@ final class DictationCoordinator {
         modelPreparationTask = Task { [engine, model] in
             do {
                 await engine.selectModel(model)
+                let loadStart = SuspendingClock.now
+                await MainActor.run { coordinator.loadWillStart(model) }
                 try await engine.prepare { progress, status in
                     Task { @MainActor in
                         coordinator.applyModelPreparationProgress(progress, status: status, model: model)
                     }
                 }
+                let loadSeconds = (SuspendingClock.now - loadStart).totalSeconds
 
                 await MainActor.run {
                     guard coordinator.selectedTranscriptionModel == model else { return }
+                    coordinator.loadDidFinish(model, seconds: loadSeconds, userInitiated: true)
                     coordinator.modelPreparationTask = nil
                     coordinator.modelPreparation = ModelPreparationState(
                         phase: .ready,
@@ -4614,12 +5126,14 @@ final class DictationCoordinator {
                 }
             } catch is CancellationError {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     if coordinator.selectedTranscriptionModel == model {
                         coordinator.modelPreparationTask = nil
                     }
                 }
             } catch {
                 await MainActor.run {
+                    coordinator.loadDidEnd(model)
                     guard coordinator.selectedTranscriptionModel == model else { return }
                     coordinator.modelPreparationTask = nil
                     coordinator.modelPreparation = ModelPreparationState.failed(error)
@@ -4645,28 +5159,14 @@ final class DictationCoordinator {
     private func startCheckpointingDictationRecorder(
         audioURL: URL,
         sessionID: UUID,
-        enablesRealtimeTranscription: Bool,
+        livePreview: LivePreviewEnginePolicy.Choice,
         usesDurableCheckpoints: Bool,
         validateStartup: () throws -> Void
     ) async throws {
         realtimeDictationCommittedText = ""
         liveDictationTranscript = ""
         clearKeyboardLiveTranscript()
-        if enablesRealtimeTranscription {
-            await engine.selectModel(selectedTranscriptionModel)
-            realtimeEngineSessionID = try await engine.startRealtimeSession(
-                partialTranscript: { [weak self] partial in
-                    Task { @MainActor in
-                        self?.updateRealtimeDictationPartial(partial)
-                    }
-                },
-                endOfUtterance: { [weak self] utterance in
-                    Task { @MainActor in
-                        self?.commitRealtimeDictationUtterance(utterance)
-                    }
-                }
-            )
-        }
+        let previewPipe = await beginRealtimeDictationStream(livePreview)
 
         let chunksDirectory: URL
         if usesDurableCheckpoints {
@@ -4675,28 +5175,6 @@ final class DictationCoordinator {
             chunksDirectory = try meetingChunkDirectory(for: sessionID)
             try? FileManager.default.removeItem(at: chunksDirectory)
             try FileManager.default.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
-        }
-
-        if enablesRealtimeTranscription {
-            let pipe = RealtimeAudioBufferPipe()
-            realtimeDictationBufferPipe = pipe
-            realtimeDictationProcessingTask = Task { [engine, pipe] in
-                for await audioBuffer in pipe.stream {
-                    do {
-                        try await engine.processRealtimeAudioBuffer(audioBuffer.buffer)
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        AppTelemetry.failure(
-                            "realtime_dictation_buffer_failed",
-                            domain: .transcription,
-                            stage: "streaming_buffer",
-                            error: error,
-                            parameters: ["surface": "dictation"]
-                        )
-                    }
-                }
-            }
         }
 
         var startupAttempt = 0
@@ -4709,8 +5187,8 @@ final class DictationCoordinator {
             fresh.onRecordingFailure = { [weak self] failure in
                 Task { @MainActor in self?.handleVoiceNoteWriterFailure(failure) }
             }
-            if let pipe = realtimeDictationBufferPipe {
-                fresh.onAudioBuffer = { [pipe] buffer in pipe.append(buffer) }
+            if let previewPipe {
+                fresh.onAudioBuffer = { [previewPipe] buffer in previewPipe.append(buffer) }
             }
             try fresh.start(chunksDirectory: chunksDirectory, retainedAudioURL: audioURL,
                             routeStage: "realtime dictation")
@@ -4740,10 +5218,218 @@ final class DictationCoordinator {
         KeyboardDiagnosticsLog.record("recording.inputReady")
         realtimeDictationRecorder = streamingRecorder
         realtimeDictationChunksDirectory = chunksDirectory
-        isRealtimeDictationSessionActive = enablesRealtimeTranscription
+        isRealtimeDictationSessionActive = previewPipe != nil
     }
 
-    private func updateRealtimeDictationPartial(_ partial: String) {
+    /// Starts streaming partials for the keyboard strip. The streaming session starts inside the processing task,
+    /// so loading the preview model never delays the recording; buffers queue in the pipe meanwhile.
+    private func beginRealtimeDictationStream(_ choice: LivePreviewEnginePolicy.Choice) async -> RealtimeAudioBufferPipe? {
+        guard choice.streams else { return nil }
+        let streamEngine: FluidAudioTranscriptionEngine
+        if choice == .dedicated {
+            streamEngine = livePreviewEngine
+            await livePreviewEngine.selectModel(.parakeetRealtimeEou120m)
+            livePreviewResidency.streamingStarted()
+        } else {
+            streamEngine = engine
+            await engine.selectModel(selectedTranscriptionModel)
+        }
+        let pipe = RealtimeAudioBufferPipe()
+        realtimeDictationBufferPipe = pipe
+        realtimeDictationEngine = streamEngine
+        realtimeDictationStreamIsFromFinalModel = choice == .finalModel
+        let token = realtimeStreamGeneration.advance()
+        let predecessor = lastRealtimeDictationTask
+        let task = Task { [weak self, streamEngine, pipe] in
+            _ = await predecessor?.value
+            guard self?.isCurrentRealtimeStream(token) == true else { return false }
+            do {
+                try await streamEngine.startRealtimeSession(
+                    partialTranscript: { [weak self] partial in
+                        Task { @MainActor in self?.updateRealtimeDictationPartial(partial, token: token) }
+                    },
+                    endOfUtterance: { [weak self] utterance in
+                        Task { @MainActor in self?.commitRealtimeDictationUtterance(utterance, token: token) }
+                    }
+                )
+            } catch {
+                if !(error is CancellationError) {
+                    AppTelemetry.failure(
+                        "realtime_dictation_start_failed",
+                        domain: .transcription,
+                        stage: "streaming_start",
+                        error: error,
+                        parameters: ["surface": "dictation", "engine": choice == .dedicated ? "preview" : "selected"]
+                    )
+                }
+                // Keep draining so queued audio is released; the final pass still runs on the full clip.
+                for await _ in pipe.stream {}
+                return false
+            }
+            guard self?.isCurrentRealtimeStream(token) == true else {
+                // Abandoned while the model loaded: close the session we just opened before the next stream uses it.
+                _ = try? await streamEngine.finishRealtimeSession()
+                return false
+            }
+            self?.isRealtimeDictationSessionReady = true
+            for await audioBuffer in pipe.stream {
+                do {
+                    try await streamEngine.processRealtimeAudioBuffer(audioBuffer.buffer)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    AppTelemetry.failure(
+                        "realtime_dictation_buffer_failed",
+                        domain: .transcription,
+                        stage: "streaming_buffer",
+                        error: error,
+                        parameters: ["surface": "dictation"]
+                    )
+                }
+            }
+            if self?.isCurrentRealtimeStream(token) != true {
+                _ = try? await streamEngine.finishRealtimeSession()
+                return false
+            }
+            return true
+        }
+        realtimeDictationProcessingTask = task
+        lastRealtimeDictationTask = task
+        return pipe
+    }
+
+    /// Ends the stream after the recorder stopped and returns what it heard (already post-processed).
+    private func endRealtimeDictationStream() async throws -> (text: String, isFromFinalModel: Bool) {
+        let isFromFinalModel = realtimeDictationStreamIsFromFinalModel
+        guard let pipe = realtimeDictationBufferPipe,
+              let task = realtimeDictationProcessingTask,
+              let streamEngine = realtimeDictationEngine
+        else {
+            resetRealtimeDictationStreamState()
+            return ("", isFromFinalModel)
+        }
+        pipe.finish()
+        let didStart: Bool
+        if isFromFinalModel {
+            didStart = await task.value
+        } else {
+            // The preview is optional: never wait on its model load, and only briefly on its queued audio.
+            guard isRealtimeDictationSessionReady,
+                  let drained = await BoundedWait.value(of: task, within: .seconds(1))
+            else {
+                abandonRealtimeDictationStream()
+                return ("", isFromFinalModel)
+            }
+            didStart = drained
+        }
+        resetRealtimeDictationStreamState()
+        defer { finishLivePreviewResidency(for: streamEngine) }
+        guard didStart else { return ("", isFromFinalModel) }
+        // The stream is a preview and a fallback; losing it must not cost the final pass.
+        do {
+            return (postProcessTranscript(try await streamEngine.finishRealtimeSession()), isFromFinalModel)
+        } catch is CancellationError where Task.isCancelled {
+            // Only the task's own cancellation stops the dictation. A backend that retired a failed live session
+            // also throws CancellationError, and that recovers like any other stream failure.
+            throw CancellationError()
+        } catch {
+            AppTelemetry.failure(
+                "realtime_dictation_finish_failed",
+                domain: .transcription,
+                stage: "streaming_finish",
+                error: error,
+                parameters: ["surface": "dictation"]
+            )
+            // Best effort: the last partial can miss the tail that finish would have flushed.
+            return (postProcessTranscript(liveDictationTranscript), isFromFinalModel)
+        }
+    }
+
+    /// Cancel and startup-failure teardown: drop the stream without finishing it. The stream task closes its own
+    /// engine session once it sees the stream is stale, and the next stream waits for it.
+    private func abandonRealtimeDictationStream() {
+        let streamEngine = realtimeDictationEngine
+        realtimeDictationBufferPipe?.finish()
+        realtimeDictationProcessingTask?.cancel()
+        resetRealtimeDictationStreamState()
+        if let streamEngine { finishLivePreviewResidency(for: streamEngine) }
+    }
+
+    private func isCurrentRealtimeStream(_ token: Int) -> Bool {
+        realtimeStreamGeneration.isCurrent(token)
+    }
+
+    private func resetRealtimeDictationStreamState() {
+        realtimeStreamGeneration.invalidate()
+        isRealtimeDictationSessionReady = false
+        realtimeDictationBufferPipe = nil
+        realtimeDictationProcessingTask = nil
+        realtimeDictationEngine = nil
+        realtimeDictationStreamIsFromFinalModel = true
+        isRealtimeDictationSessionActive = false
+    }
+
+    private func finishLivePreviewResidency(for streamEngine: FluidAudioTranscriptionEngine) {
+        guard streamEngine === livePreviewEngine else { return }
+        applyLivePreviewResidency(livePreviewResidency.streamingEnded())
+    }
+
+    private func handleLivePreviewMemoryWarning() {
+        KeyboardDiagnosticsLog.record("livePreview.memoryWarning", ["loaded": String(livePreviewResidency.isLoaded)])
+        applyLivePreviewResidency(livePreviewResidency.memoryWarning())
+    }
+
+    private func releaseDedicatedLivePreviewEngine() {
+        applyLivePreviewResidency(livePreviewResidency.dedicatedEngineNotNeeded())
+    }
+
+    private func applyLivePreviewResidency(_ action: LivePreviewResidency.Action) {
+        guard action == .unload else { return }
+        Task { [livePreviewEngine] in await livePreviewEngine.unloadModel(.parakeetRealtimeEou120m) }
+    }
+
+    var livePreviewDownloadOffer: LivePreviewDownloadOffer {
+        LivePreviewDownloadOffer.state(
+            previewModelDownloaded: LocalTranscriptionModel.parakeetRealtimeEou120m.isDownloaded,
+            selectedModelStreams: selectedTranscriptionModel.supportsRealtimeStreaming,
+            previewDownloadProgress: livePreviewDownloadProgress,
+            isPreviewDownloading: isLivePreviewModelDownloading,
+            otherDownloadActive: modelPreparation.phase == .downloading
+        )
+    }
+
+    func downloadLivePreviewModel() {
+        guard case .available = livePreviewDownloadOffer else { return }
+        isLivePreviewModelDownloading = true
+        livePreviewDownloadProgress = nil
+        Task { [weak self] in
+            do {
+                let startedInBackground = try await ModelBackgroundDownloadService.shared.startDownload(
+                    for: .parakeetRealtimeEou120m
+                )
+                // false: already on disk (or finalized now), so the delegate will not call back.
+                if !startedInBackground { self?.finishLivePreviewDownload() }
+            } catch {
+                self?.finishLivePreviewDownload()
+                AppTelemetry.failure(
+                    "live_preview_download_failed",
+                    domain: .model,
+                    stage: "start",
+                    error: error,
+                    parameters: ["engine": LocalTranscriptionModel.parakeetRealtimeEou120m.engineIdentifier]
+                )
+            }
+        }
+    }
+
+    private func finishLivePreviewDownload() {
+        isLivePreviewModelDownloading = false
+        livePreviewDownloadProgress = nil
+        publishKeyboardModelCatalog()
+    }
+
+    private func updateRealtimeDictationPartial(_ partial: String, token: Int) {
+        guard isCurrentRealtimeStream(token) else { return }
         let partial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !partial.isEmpty else { return }
 
@@ -4756,7 +5442,8 @@ final class DictationCoordinator {
         saveKeyboardLiveTranscript(text: liveDictationTranscript, isFinal: false)
     }
 
-    private func commitRealtimeDictationUtterance(_ utterance: String) {
+    private func commitRealtimeDictationUtterance(_ utterance: String, token: Int) {
+        guard isCurrentRealtimeStream(token) else { return }
         let utterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !utterance.isEmpty else { return }
 
@@ -4841,6 +5528,12 @@ final class DictationCoordinator {
             completion?(.failed("Muesli is busy"))
             return
         }
+        // Notepad bursts never upload, so they never probe: a probe tells the server when the user is recording.
+        if !startsAsNotepad {
+            prewarmRemoteProcessing(startedFromKeyboard: isKeyboardHandoffActive, source: source)
+        }
+        // Opening the app no longer loads the model, so the load starts here and overlaps the speech.
+        prewarmModelIfNeeded(.recordingStart)
         recordingStartupInProgress = true
         activeRequest = request
         let usesPersistentKeyboardSession = (source == "keyboard" && MuesliPreferences.keyboardSessionModeEnabled)
@@ -4851,6 +5544,12 @@ final class DictationCoordinator {
         realtimeDictationCommittedText = ""
         clearKeyboardLiveTranscript()
         let kind: RecordingSessionKind = deliversToKeyboard ? .keyboardDictation : .quickDictation
+        let livePreviewChoice = LivePreviewEnginePolicy.choose(
+            selectedModelStreams: selectedTranscriptionModel.supportsRealtimeStreaming,
+            isKeyboardDictation: source == "keyboard",
+            startsAsNotepad: startsAsNotepad,
+            previewModelDownloaded: LocalTranscriptionModel.parakeetRealtimeEou120m.isDownloaded
+        )
         let longModeThreshold = startsAsNotepad
             ? VoiceNoteRecordingSchedule.checkpointIntervalSeconds
             : configuredLongVoiceNoteThreshold()
@@ -4939,18 +5638,25 @@ final class DictationCoordinator {
                             } else {
                                 checkpointDirectory = nil
                             }
+                            let previewPipe = await beginRealtimeDictationStream(livePreviewChoice)
+                            var previewFeed: (@Sendable (AVAudioPCMBuffer) -> Void)?
+                            if let previewPipe {
+                                previewFeed = { buffer in previewPipe.append(buffer) }
+                            }
                             try validateStartup()
                             guard keyboardMicSession.owns(micSessionID), !Task.isCancelled else { throw CancellationError() }
                             try keyboardSessionKeeper.beginSegment(
                                 outputURL: audioURL,
-                                checkpointDirectory: checkpointDirectory
+                                checkpointDirectory: checkpointDirectory,
+                                onAudioBuffer: previewFeed
                             )
+                            isRealtimeDictationSessionActive = previewPipe != nil
                             transitionKeyboardSession(.recordingStarted(request.id))
-                        } else if selectedTranscriptionModel.supportsRealtimeStreaming || longModeThreshold != nil {
+                        } else if livePreviewChoice.streams || longModeThreshold != nil {
                             try await startCheckpointingDictationRecorder(
                                 audioURL: audioURL,
                                 sessionID: session.id,
-                                enablesRealtimeTranscription: selectedTranscriptionModel.supportsRealtimeStreaming,
+                                livePreview: livePreviewChoice,
                                 usesDurableCheckpoints: longModeThreshold != nil,
                                 validateStartup: validateStartup
                             )
@@ -5030,7 +5736,9 @@ final class DictationCoordinator {
                     if deliversToKeyboard {
                         await processPendingKeyboardCommand()
                     }
-                    if !requiresLiveActivity, !(source == "keyboard" && keyboardMicActivity.hasActivity(sessionID: micSessionID)) {
+                    // A keyboard recording on the persistent mic session never gets a voice note card: it is the keyboard mic
+                    // card's job, and that card is off unless the user turned it on.
+                    if !requiresLiveActivity, !(source == "keyboard" && micSessionID != nil) {
                         Task {
                             await liveActivityController.start(
                                 session: session,
@@ -5116,7 +5824,13 @@ final class DictationCoordinator {
     ) {
         let backgroundTaskID = beginTranscriptionBackgroundTask()
         let task = Task {
-            defer { endTranscriptionBackgroundTask(matching: backgroundTaskID) }
+            let trace = DictationExitTrace(requestID: request.id) { KeyboardDiagnosticsLog.record($0) }
+            trace.reach(.transcribing)
+            let transcriptionStartedAt = ContinuousClock.now
+            defer {
+                endTranscriptionBackgroundTask(matching: backgroundTaskID)
+                trace.closeIfOpen()
+            }
 
             do {
                 await engine.selectModel(selectedTranscriptionModel)
@@ -5124,7 +5838,13 @@ final class DictationCoordinator {
                     sessionID: session.id,
                     requestID: request.id,
                     runnerID: lifecycleRunnerID
-                ) else { return }
+                ) else {
+                    finishLifecycleLost(trace)
+                    return
+                }
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.transcriptionStarted(
+                    request: request.id, model: engine.identifier, audioMs: nil
+                ))
                 saveKeyboardHandoff(
                     requestID: request.id,
                     phase: .transcribingStarted,
@@ -5163,8 +5883,20 @@ final class DictationCoordinator {
                     sessionID: session.id,
                     requestID: request.id,
                     runnerID: lifecycleRunnerID
-                ) else { return }
+                ) else {
+                    finishLifecycleLost(trace)
+                    return
+                }
                 let text = postProcessTranscript(rawText)
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.transcriptionFinished(
+                    request: request.id,
+                    model: engine.identifier,
+                    durationMs: Self.milliseconds(since: transcriptionStartedAt),
+                    source: .onDevice,
+                    characters: text.count
+                ))
+                let delivery = try await finalDeliveryText(for: request, transcript: text)
+                trace.reach(.persisting)
                 let savedTranscript = Transcript(
                     sessionID: session.id,
                     text: text,
@@ -5195,15 +5927,22 @@ final class DictationCoordinator {
                     id: existingResult?.id ?? UUID(),
                     requestID: request.id,
                     sessionID: savedTranscript.sessionID,
-                    text: text,
+                    text: delivery.text,
                     createdAt: completedSession.createdAt,
                     engineIdentifier: engine.identifier,
-                    source: completedSession.source
+                    source: completedSession.source,
+                    rewrite: delivery.rewrite
                 )
                 try store.saveResult(result)
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.resultPersisted(
+                    request: request.id, historyID: completedSession.id, characters: delivery.text.count
+                ))
                 scheduleICloudSyncAfterLocalChange(reason: "dictation_completed")
-                deliverKeyboardTranscript(text, requestID: request.id)
+                trace.reach(.delivering)
+                deliverKeyboardTranscript(delivery.text, requestID: request.id)
                 try store.clearPendingRequest(matching: request.id)
+                trace.reach(.completed)
+                trace.finish(.saved)
                 activeRequest = nil
                 activeSession = nil
                 transitionKeyboardSession(.requestFinished)
@@ -5230,8 +5969,12 @@ final class DictationCoordinator {
                     sessionID: session.id,
                     requestID: request.id,
                     runnerID: lifecycleRunnerID
-                ) else { return }
+                ) else {
+                    finishLifecycleLost(trace)
+                    return
+                }
                 let failureReason = voiceNoteFailureReason(for: error)
+                finishFailedDictation(trace, error: error, failure: failureReason, startedAt: transcriptionStartedAt)
                 _ = await persistVoiceNoteFailure(
                     session,
                     reason: failureReason,
@@ -5280,7 +6023,13 @@ final class DictationCoordinator {
     }
 
     private func stopRecording(requestID: UUID) {
-        guard !rejectConflictingKeyboardCommand(requestID: requestID, action: .stop) else { return }
+        KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopReceived(
+            request: requestID, source: isKeyboardHandoffActive ? "keyboard" : "app"
+        ))
+        guard !rejectConflictingKeyboardCommand(requestID: requestID, action: .stop) else {
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopIgnored(request: requestID, reason: .conflictingCommand))
+            return
+        }
 
         // A Stop delivered after relaunch has no live recorder to stop. Resolve
         // persisted work before adopting its ID; otherwise adoption itself makes
@@ -5288,8 +6037,10 @@ final class DictationCoordinator {
         if !isRecording && !recordingStartupInProgress {
             let request = (try? store.pendingRequest()).flatMap { $0.id == requestID ? $0 : nil }
                 ?? DictationRequest(id: requestID)
-            if refreshActiveKeyboardRequestIfNeeded(request) { return }
-            if recoverKeyboardRequestIfNeeded(request) { return }
+            if refreshActiveKeyboardRequestIfNeeded(request) || recoverKeyboardRequestIfNeeded(request) {
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopIgnored(request: requestID, reason: .recoveredFromStorage))
+                return
+            }
             let message = "Recording was interrupted. Start a new dictation."
             try? store.saveStatus(.init(requestID: requestID, phase: .failed, message: message))
             saveKeyboardHandoff(requestID: requestID, phase: .failed, message: message)
@@ -5309,13 +6060,17 @@ final class DictationCoordinator {
             session = try? store.recordingSession(requestID: requestID)
         } else {
             let message = "No active recording found. Start a new voice note."
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopIgnored(request: requestID, reason: .noActiveRequest))
             statusText = message
             try? store.saveStatus(.init(requestID: requestID, phase: .failed, message: message))
             saveKeyboardHandoff(requestID: requestID, phase: .failed, message: message)
             return
         }
 
-        guard isRecording else { return }
+        guard isRecording else {
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopIgnored(request: requestID, reason: .notRecording))
+            return
+        }
 
         if let thresholdSession = session,
            !thresholdSession.isLongForm,
@@ -5332,7 +6087,10 @@ final class DictationCoordinator {
                   runner.sessionID == session.id,
                   runner.requestID == request.id,
                   transitionVoiceNoteLifecycle(.stopRequested(session.id))
-            else { return }
+            else {
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.stopIgnored(request: requestID, reason: .lifecycleRejected))
+                return
+            }
             lifecycleRunnerID = runner.id
             stopVoiceNoteRecordingTasks(sessionID: session.id)
             if session.isLongForm {
@@ -5347,6 +6105,7 @@ final class DictationCoordinator {
         } else {
             lifecycleRunnerID = nil
         }
+        let elapsedAtStop = currentRecordingElapsedTime()
         isRecording = false
         stopMetering()
         stopRecordingTimer()
@@ -5388,13 +6147,18 @@ final class DictationCoordinator {
             ? Result { try keyboardSessionKeeper.finishSegment() } : nil
         let backgroundTaskID = beginTranscriptionBackgroundTask()
         let transcriptionTask = Task {
+            // One `dictation.exit` event per request, whichever way this task leaves: see DictationExitTrace.
+            let trace = DictationExitTrace(requestID: request.id) { KeyboardDiagnosticsLog.record($0) }
+            trace.reach(.stopping)
+            var transcriptionStartedAt: ContinuousClock.Instant?
             defer {
                 endTranscriptionBackgroundTask(matching: backgroundTaskID)
+                trace.closeIfOpen()
             }
 
             do {
+                trace.reach(.finalizingAudio)
                 let usesCheckpointingRecorder = realtimeDictationRecorder != nil
-                let usesRealtimeStreaming = usesCheckpointingRecorder && isRealtimeDictationSessionActive
                 let audioURL: URL
                 var finalCheckpoint: MeetingAudioChunk?
                 var finalWriterFailure: CheckpointingAudioWriterFailure?
@@ -5411,39 +6175,24 @@ final class DictationCoordinator {
                     realtimeDictationRecorder = nil
                     finalCheckpoint = stoppedAudio?.finalChunk
                     finalWriterFailure = stoppedAudio?.writerFailure
-                    if usesRealtimeStreaming {
-                        realtimeDictationBufferPipe?.finish()
-                        await realtimeDictationProcessingTask?.value
-                    }
-                    realtimeDictationProcessingTask = nil
-                    realtimeDictationBufferPipe = nil
-                    isRealtimeDictationSessionActive = false
                     guard let retainedAudioURL = stoppedAudio?.retainedAudioURL else {
                         throw AudioRecorder.RecordingError.noRecording
                     }
                     audioURL = retainedAudioURL
-                    if usesRealtimeStreaming {
-                        if selectedTranscriptionModel == .nemotron35 {
-                            let finishedText = try await RealtimeTranscriptionRecovery.finishOrUseSavedAudio {
-                                guard !isRecordingSessionCancelled(requestID: request.id),
-                                      let currentSession = activeSession ?? session,
-                                      let lifecycleRunnerID,
-                                      isCurrentVoiceNoteLifecycle(
-                                        sessionID: currentSession.id,
-                                        requestID: request.id,
-                                        runnerID: lifecycleRunnerID
-                                      ) else { throw CancellationError() }
-                            } finish: {
-                                try await engine.finishRealtimeSession()
-                            }
-                            realtimeText = postProcessTranscript(finishedText)
-                        } else {
-                            realtimeText = postProcessTranscript(try await engine.finishRealtimeSession())
-                        }
-                    }
                 } else {
                     audioURL = try recorder.stop()
                 }
+                let audioFacts = AudioFileFacts.read(audioURL)
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.recordingStopped(
+                    request: request.id,
+                    durationMs: Int(elapsedAtStop * 1_000),
+                    samples: audioFacts?.frames ?? 0,
+                    bytes: audioFacts?.bytes ?? 0,
+                    fileWritten: audioFacts != nil
+                ))
+                // Both recorders have stopped feeding the pipe; finish whichever engine streamed.
+                let stream = try await endRealtimeDictationStream()
+                realtimeText = stream.text
 
                 if let currentSession = activeSession ?? session,
                    currentSession.longFormThresholdSeconds != nil {
@@ -5457,7 +6206,10 @@ final class DictationCoordinator {
                               requestID: request.id,
                               runnerID: lifecycleRunnerID
                           )
-                    else { return }
+                    else {
+                        finishLifecycleLost(trace)
+                        return
+                    }
                     longVoiceNoteCheckpointCount = manifest.entries.count
                     let checkpointFinalizationFailed = finalWriterFailure == .checkpointWrite
                         || finalWriterFailure == .checkpointRotation
@@ -5510,7 +6262,10 @@ final class DictationCoordinator {
                               requestID: request.id,
                               runnerID: lifecycleRunnerID
                           )
-                    else { return }
+                    else {
+                        finishLifecycleLost(trace)
+                        return
+                    }
                     currentSession.phase = .transcribing
                     currentSession.lastTranscriptionAttemptAt = .now
                     activeSession = currentSession
@@ -5520,6 +6275,11 @@ final class DictationCoordinator {
                     }
                 }
                 statusText = "Transcribing"
+                trace.reach(.transcribing)
+                transcriptionStartedAt = ContinuousClock.now
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.transcriptionStarted(
+                    request: request.id, model: engine.identifier, audioMs: audioFacts?.durationMs
+                ))
                 if startedFromKeyboard {
                     saveKeyboardHandoff(
                         requestID: request.id,
@@ -5528,19 +6288,71 @@ final class DictationCoordinator {
                     )
                 }
 
-                let text: String
-                if realtimeText.isEmpty {
-                    let outcome = try await runKeyboardTranscriptionJob(
-                        audioURL: audioURL,
-                        request: request,
-                        startedFromKeyboard: startedFromKeyboard
-                    )
-                    guard case .completed(let rawText) = outcome else {
-                        throw VoiceNoteRetryError.timeout
+                // Two passes: the streaming text was only a preview. The full-clip pass (on-device beside the
+                // remote endpoint) is inserted; the stream is the fallback when that pass fails or comes back empty.
+                let decision = try await FinalTextPolicy.resolve(
+                    streamingText: realtimeText,
+                    isLongForm: (activeSession ?? session)?.isLongForm == true,
+                    streamingIsFromFinalModel: stream.isFromFinalModel,
+                    timeoutError: VoiceNoteRetryError.timeout
+                ) {
+                    // With streaming text to fall back to, the policy swallows this pass's failure; record why here.
+                    let fallsBackToStream = !realtimeText.isEmpty
+                    let outcome: OfflineTranscriptionJobOutcome<RemoteTranscriptionOrchestrator.Outcome>
+                    do {
+                        outcome = try await self.runKeyboardTranscriptionJob(
+                            audioURL: audioURL,
+                            request: request,
+                            startedFromKeyboard: startedFromKeyboard,
+                            source: (self.activeSession ?? session)?.source
+                        )
+                    } catch {
+                        if fallsBackToStream, !(error is CancellationError) {
+                            AppTelemetry.failure(
+                                "dictation_final_pass_failed",
+                                domain: .transcription,
+                                stage: "final_pass",
+                                error: error,
+                                parameters: ["engine": self.engine.identifier, "fallback": "streaming"]
+                            )
+                        }
+                        throw error
                     }
-                    text = postProcessTranscript(rawText)
-                } else {
-                    text = realtimeText
+                    guard case .completed(let transcription) = outcome else {
+                        if fallsBackToStream {
+                            AppTelemetry.failure(
+                                "dictation_final_pass_failed",
+                                domain: .transcription,
+                                stage: "final_pass_timeout",
+                                error: VoiceNoteRetryError.timeout,
+                                isTimeout: true,
+                                parameters: ["engine": self.engine.identifier, "fallback": "streaming"]
+                            )
+                        }
+                        return nil
+                    }
+                    return FinalTextPolicy.FinalPass(
+                        text: self.postProcessTranscript(transcription.text),
+                        isRemote: transcription.source == .remote
+                    )
+                }
+                let text = decision.text
+                let textSource: TextSource = switch decision.source {
+                case .streaming: .streaming
+                case .finalPass(let isRemote): isRemote ? .remote : .onDevice
+                }
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.transcriptionFinished(
+                    request: request.id,
+                    model: engine.identifier,
+                    durationMs: Self.milliseconds(since: transcriptionStartedAt),
+                    source: textSource,
+                    characters: text.count
+                ))
+                let transcriptEngineIdentifier = decision.source == .finalPass(isRemote: true)
+                    ? RemoteTranscriptionService.engineIdentifier
+                    : engine.identifier
+                if decision.source == .streaming {
+                    KeyboardDiagnosticsLog.record("dictation.finalText", ["source": "streaming"])
                 }
                 if let currentSession = activeSession ?? session {
                     guard let lifecycleRunnerID,
@@ -5549,10 +6361,14 @@ final class DictationCoordinator {
                               requestID: request.id,
                               runnerID: lifecycleRunnerID
                           )
-                    else { return }
+                    else {
+                        finishLifecycleLost(trace)
+                        return
+                    }
                 }
                 liveDictationTranscript = text
                 guard !isRecordingSessionCancelled(requestID: request.id) else {
+                    trace.finish(.cancelled, detail: cancelDetail(for: request.id))
                     if startedFromKeyboard {
                         saveKeyboardHandoff(requestID: request.id, phase: .cancelled, message: "Cancelled")
                         saveKeyboardRuntimeStatus(
@@ -5571,6 +6387,8 @@ final class DictationCoordinator {
                 if isKeyboardSessionArmed {
                     transitionKeyboardSession(.transcribing(request.id))
                 }
+                let delivery = try await finalDeliveryText(for: request, transcript: text)
+                trace.reach(.persisting)
                 let completedSession = activeSession ?? session
                 let transcript: Transcript?
                 let resultCreatedAt: Date
@@ -5579,14 +6397,14 @@ final class DictationCoordinator {
                     let savedTranscript = Transcript(
                         sessionID: completedSession.id,
                         text: text,
-                        engineIdentifier: engine.identifier
+                        engineIdentifier: transcriptEngineIdentifier
                     )
                     try store.saveTranscript(savedTranscript)
                     cacheTranscript(savedTranscript)
                     completedSession.phase = .completed
                     completedSession.audioFileName = completedSession.audioFileName ?? audioURL.lastPathComponent
                     completedSession.transcriptID = savedTranscript.id
-                    completedSession.engineIdentifier = engine.identifier
+                    completedSession.engineIdentifier = transcriptEngineIdentifier
                     completedSession.errorMessage = nil
                     completedSession.protectedAudioUntilTranscriptCompletes = false
                     completedSession.hasDurableAudioCheckpoint = false
@@ -5606,17 +6424,24 @@ final class DictationCoordinator {
                 let result = DictationResult(
                     requestID: request.id,
                     sessionID: transcript?.sessionID,
-                    text: text,
+                    text: delivery.text,
                     createdAt: resultCreatedAt,
-                    engineIdentifier: engine.identifier,
-                    source: completedSession?.source
+                    engineIdentifier: transcriptEngineIdentifier,
+                    source: completedSession?.source,
+                    rewrite: delivery.rewrite
                 )
                 try store.saveResult(result)
+                KeyboardDiagnosticsLog.record(DiagnosticsEvents.resultPersisted(
+                    request: request.id, historyID: completedSession?.id, characters: delivery.text.count
+                ))
                 scheduleICloudSyncAfterLocalChange(reason: "dictation_completed")
+                trace.reach(.delivering)
                 if startedFromKeyboard {
-                    deliverKeyboardTranscript(text, requestID: request.id)
+                    deliverKeyboardTranscript(delivery.text, requestID: request.id)
                 }
                 try store.clearPendingRequest(matching: request.id)
+                trace.reach(.completed)
+                trace.finish(.saved)
                 refreshHistory()
                 lastTranscript = text
                 activeRequest = nil
@@ -5672,10 +6497,14 @@ final class DictationCoordinator {
                               requestID: request.id,
                               runnerID: lifecycleRunnerID
                           )
-                    else { return }
+                    else {
+                        finishLifecycleLost(trace)
+                        return
+                    }
                 }
                 var failedVoiceNoteSession: RecordingSession?
                 let failureReason = voiceNoteFailureReason(for: error)
+                finishFailedDictation(trace, error: error, failure: failureReason, startedAt: transcriptionStartedAt)
                 if var session = activeSession ?? session {
                     session = await persistVoiceNoteFailure(
                         session,
@@ -5717,13 +6546,9 @@ final class DictationCoordinator {
                 resumeKeyboardSessionKeeperIfNeeded()
                 publishKeyboardSessionReadyIfAvailable()
                 clearPersistentKeyboardSessionRoute(for: request.id)
-                releaseRealtimeEngineSession()
-                realtimeDictationRecorder?.cancel()
+                        realtimeDictationRecorder?.cancel()
                 realtimeDictationRecorder = nil
-                realtimeDictationBufferPipe?.finish()
-                realtimeDictationBufferPipe = nil
-                realtimeDictationProcessingTask?.cancel()
-                realtimeDictationProcessingTask = nil
+                abandonRealtimeDictationStream()
                 if failedVoiceNoteSession?.protectedAudioUntilTranscriptCompletes != true,
                    let realtimeDictationChunksDirectory {
                     try? FileManager.default.removeItem(at: realtimeDictationChunksDirectory)
@@ -5922,7 +6747,7 @@ final class DictationCoordinator {
                 throw CancellationError()
             }
             startMeetingMetering()
-            prewarmModelIfNeeded(reason: "meeting_recording")
+            prewarmModelIfNeeded(.meetingRecording)
             refreshHistory()
             AppTelemetry.signal("meeting_recording_started")
             Task {
@@ -7127,12 +7952,30 @@ final class DictationCoordinator {
         }
     }
 
+    /// Where a dictation was started, for the remote processing rule that the keyboard needs Full Access.
+    private func remoteProcessingOrigin(startedFromKeyboard: Bool, source: String?) -> RemoteDictationOrigin {
+        .resolve(
+            startedFromKeyboard: startedFromKeyboard,
+            isActionButton: ActionButtonCaptureSource.isActionButton(source),
+            keyboardHasFullAccess: (try? store.keyboardExtensionStatus())?.hasOpenAccess
+        )
+    }
+
+    private func prewarmRemoteProcessing(startedFromKeyboard: Bool, source: String?) {
+        let origin = remoteProcessingOrigin(startedFromKeyboard: startedFromKeyboard, source: source)
+        Task { await RemoteTranscriptionService.shared.prewarm(origin: origin) }
+    }
+
+    /// The one path that can use the Custom LLM endpoint. Recovery, retries, notepad bursts, long voice notes,
+    /// meetings and the onboarding test stay on the phone.
     private func runKeyboardTranscriptionJob(
         audioURL: URL,
         request: DictationRequest,
-        startedFromKeyboard: Bool
-    ) async throws -> OfflineTranscriptionJobOutcome<String> {
-        try await runOfflineTranscriptionJob(
+        startedFromKeyboard: Bool,
+        source: String?
+    ) async throws -> OfflineTranscriptionJobOutcome<RemoteTranscriptionOrchestrator.Outcome> {
+        let origin = remoteProcessingOrigin(startedFromKeyboard: startedFromKeyboard, source: source)
+        return try await runOfflineTranscriptionJob(
             audioURL: audioURL,
             onProgress: { [weak self] update in
                 self?.keyboardTranscriptionProgressUpdate(
@@ -7143,7 +7986,9 @@ final class DictationCoordinator {
             },
             onTimeout: {}
         ) { [engine] progress in
-            try await engine.transcribe(audioURL: audioURL, progress: progress)
+            try await RemoteTranscriptionService.shared.transcribe(audioURL: audioURL, origin: origin) {
+                try await engine.transcribe(audioURL: audioURL, progress: progress)
+            }
         }
     }
 
@@ -7356,8 +8201,11 @@ final class DictationCoordinator {
                     await self.processPendingKeyboardCommand()
                 case .modelSelectionRequested:
                     self.processPendingKeyboardModelSelection()
+                case .readinessProbe:
+                    self.readinessPublisher.beat()
                 case .handoffStatusChanged, .runtimeStatusChanged, .liveTranscriptChanged,
-                     .modelCatalogChanged, .resultChanged, .ownershipChanged:
+                     .modelCatalogChanged, .resultChanged, .ownershipChanged, .typingSettingsChanged,
+                     .readinessChanged:
                     continue
                 }
             }
@@ -7405,7 +8253,7 @@ final class DictationCoordinator {
                 phase: .cancelled,
                 message: "Cancelled"
             )
-            cancelRecording(requestID: command.requestID)
+            cancelRecording(requestID: command.requestID, source: .keyboardCommand)
             try? store.clearPendingCommand(ifMatching: command)
             return
         }
@@ -7451,7 +8299,8 @@ final class DictationCoordinator {
             activeRequestID: nil,
             phase: .idle,
             message: "Keyboard session ready",
-            supportsBackgroundStart: true
+            supportsBackgroundStart: true,
+            coalescingUnchanged: true
         )
     }
 
@@ -7534,7 +8383,8 @@ final class DictationCoordinator {
         phase: DictationPhase,
         message: String?,
         supportsBackgroundStart: Bool = false,
-        inputLevel: Double? = nil
+        inputLevel: Double? = nil,
+        coalescingUnchanged: Bool = false
     ) {
         if let sessionID = keyboardMicSession.id {
             keyboardMicActivity.update(
@@ -7543,6 +8393,7 @@ final class DictationCoordinator {
                 isReady: keyboardSessionKeeper.canAcceptStartCommand
             )
         }
+        publishReadiness()
         let status = keyboardRuntimeStatus(
             isActive: isActive,
             activeRequestID: activeRequestID,
@@ -7551,6 +8402,12 @@ final class DictationCoordinator {
             supportsBackgroundStart: supportsBackgroundStart,
             inputLevel: inputLevel
         )
+
+        let now = Date()
+        if coalescingUnchanged, !keyboardRuntimeStatusPublishPolicy.shouldPublish(status, now: now) {
+            return
+        }
+        keyboardRuntimeStatusPublishPolicy.notePublished(status, now: now)
 
         // Lifecycle writes stay ordered behind any queued waveform samples so a
         // stale recording level cannot overwrite a later terminal phase.
@@ -7579,7 +8436,9 @@ final class DictationCoordinator {
             message: message,
             supportsBackgroundStart: supportsBackgroundStart,
             canAcceptStartCommand: canAcceptStartCommand,
-            inputLevel: runtimeInputLevel
+            inputLevel: runtimeInputLevel,
+            rewriteAvailable: MuesliPreferences.isVoiceRewriteConfigured,
+            remoteProcessingEnabled: MuesliPreferences.isRemoteProcessingActive
         )
     }
 
@@ -7595,6 +8454,7 @@ final class DictationCoordinator {
             inputLevel: publishedLevel
         )
         let store = store
+        keyboardRuntimeStatusPublishPolicy.invalidate()
         keyboardRuntimeStatusQueue.async {
             try? store.saveKeyboardRuntimeStatus(status)
         }
@@ -7613,6 +8473,10 @@ final class DictationCoordinator {
             state = KeyboardHandoffState(requestID: requestID, phase: phase, message: message)
         }
         try? store.saveKeyboardHandoffState(state)
+        // Progress updates rewrite the same phase many times a second; the log keeps the transitions only.
+        if previous?.requestID != requestID || previous?.phase != phase {
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.handoffSaved(request: requestID, phase: phase.rawValue))
+        }
     }
 
     private func saveKeyboardLiveTranscript(text: String, isFinal: Bool) {
@@ -7670,15 +8534,45 @@ final class DictationCoordinator {
         return pasteboard.changeCount != previousCount
     }
 
+    /// The text to deliver for a finished keyboard transcription. For a voice rewrite request the
+    /// transcript is the spoken instruction: it is applied to the request's text, and a failure
+    /// throws so the instruction is never inserted into the field.
+    private func finalDeliveryText(
+        for request: DictationRequest,
+        transcript: String
+    ) async throws -> (text: String, rewrite: RewriteContext?) {
+        guard request.rewrite != nil else { return (transcript, nil) }
+        saveKeyboardHandoff(requestID: request.id, phase: .transcribingStarted, message: "Rewriting")
+        AppTelemetry.signal("voice_rewrite_started")
+        do {
+            let text = try await voiceRewriteService.finalText(
+                rewriteOriginal: request.rewrite?.original,
+                transcript: transcript
+            )
+            AppTelemetry.signal("voice_rewrite_finished")
+            return (text, request.rewrite)
+        } catch {
+            AppTelemetry.signal("voice_rewrite_failed")
+            throw error
+        }
+    }
+
     /// Uses an explicit time for deterministic tests; otherwise evaluates freshness
     /// after the store reads so their latency cannot keep an expired status fresh.
     func deliverKeyboardTranscript(_ text: String, requestID: UUID, now: Date? = nil) {
         let extensionStatus = try? store.keyboardExtensionStatus()
         let session = try? store.recordingSession(requestID: requestID)
         let copiesActionButtonText = ActionButtonCaptureSource.isActionButton(session?.source)
-        let keyboardCanInsertDirectly = extensionStatus?.hasOpenAccess == true
-            && extensionStatus?.isVisible == true
-            && extensionStatus.map { (now ?? .now).timeIntervalSince($0.lastSeenAt) < 3.5 } == true
+        let now = now ?? .now
+        let heartbeatAge = extensionStatus.map { now.timeIntervalSince($0.lastSeenAt) }
+        let delivery = KeyboardDeliveryPolicy.decide(extensionStatus.map {
+            KeyboardExtensionPresence(
+                hasOpenAccess: $0.hasOpenAccess,
+                isVisible: $0.isVisible,
+                lastSeenAge: now.timeIntervalSince($0.lastSeenAt)
+            )
+        })
+        let keyboardCanInsertDirectly = delivery.canInsertDirectly
 
         if keyboardCanInsertDirectly {
             // Shortcuts copies the returned result in the background. Copy here
@@ -7695,6 +8589,9 @@ final class DictationCoordinator {
                 phase: .resultReady,
                 message: "Ready to insert"
             )
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.deliveryOutcome(
+                request: requestID, route: .insertDirect, reason: delivery.reason, heartbeatAge: heartbeatAge
+            ))
         } else {
             let didCopy = copyTranscriptToPasteboard(text)
             clearKeyboardLiveTranscript()
@@ -7706,6 +8603,9 @@ final class DictationCoordinator {
             KeyboardDiagnosticsLog.record("dictation.delivery", [
                 "destination": didCopy ? "clipboard" : "foregroundCopyRequired"
             ])
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.deliveryOutcome(
+                request: requestID, route: didCopy ? .copied : .copyRequired, reason: delivery.reason, heartbeatAge: heartbeatAge
+            ))
         }
     }
 
@@ -7775,10 +8675,19 @@ final class DictationCoordinator {
                 self?.handleTranscriptionBackgroundTaskExpiration()
             }
         }
+        KeyboardDiagnosticsLog.record(DiagnosticsEvents.backgroundTask(
+            request: activeRequest?.id,
+            state: transcriptionBackgroundTask == .invalid ? .denied : .begin,
+            remaining: UIApplication.shared.backgroundTimeRemaining
+        ))
         return transcriptionBackgroundTask
     }
 
     private func handleTranscriptionBackgroundTaskExpiration() {
+        // The OS is about to suspend the app. A dictation still transcribing at this point is the usual way one is lost.
+        KeyboardDiagnosticsLog.record(DiagnosticsEvents.backgroundTask(
+            request: activeRequest?.id, state: .expired, remaining: UIApplication.shared.backgroundTimeRemaining
+        ))
         defer { endTranscriptionBackgroundTask() }
         guard case .transcribing(let sessionID) = meetingLifecycleState.phase,
               let operationID = meetingLifecycleRunner?.id
@@ -7814,9 +8723,16 @@ final class DictationCoordinator {
               transcriptionBackgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(transcriptionBackgroundTask)
         transcriptionBackgroundTask = .invalid
+        KeyboardDiagnosticsLog.record(DiagnosticsEvents.backgroundTask(
+            request: activeRequest?.id, state: .end, remaining: UIApplication.shared.backgroundTimeRemaining
+        ))
     }
 
-    private func cancelRecording(requestID: UUID) {
+    private func cancelRecording(requestID: UUID, source: DictationCancelSource) {
+        lastDictationCancel = (requestID, source)
+        KeyboardDiagnosticsLog.record(DiagnosticsEvents.cancelled(
+            request: requestID, by: source, stage: currentDictationStage(for: requestID)
+        ))
         guard activeRequest?.id == requestID else {
             if let pendingRequest = try? store.pendingRequest(), pendingRequest.id == requestID {
                 try? store.clearPendingRequest(matching: requestID)
@@ -7901,6 +8817,62 @@ final class DictationCoordinator {
         clearKeyboardLiveTranscript()
     }
 
+    // MARK: Stop-to-save diagnostics
+
+    /// Where a request is in its life, for the `dictation.cancelled` event.
+    private func currentDictationStage(for requestID: UUID) -> DictationStage {
+        guard activeRequest?.id == requestID else { return .requested }
+        if recordingStartupInProgress && activeSession == nil { return .startup }
+        if isRecording { return .recording }
+        if statusText == "Transcribing" || voiceNoteLifecycleState.isWorkActive { return .transcribing }
+        return .requested
+    }
+
+    private func cancelDetail(for requestID: UUID) -> [String: String] {
+        let source = lastDictationCancel.flatMap { $0.request == requestID ? $0.source : nil } ?? .unknown
+        return ["cancel_by": source.rawValue]
+    }
+
+    /// The task found it no longer owns the request: a cancel took it, or something newer did.
+    private func finishLifecycleLost(_ trace: DictationExitTrace) {
+        if let cancel = lastDictationCancel, cancel.request == trace.requestID {
+            trace.finish(.cancelled, detail: ["cancel_by": cancel.source.rawValue])
+        } else {
+            trace.finish(.superseded)
+        }
+    }
+
+    private func finishFailedDictation(
+        _ trace: DictationExitTrace,
+        error: Error,
+        failure: VoiceNoteTranscriptionFailureReason,
+        startedAt: ContinuousClock.Instant?
+    ) {
+        if error is CancellationError {
+            let known = lastDictationCancel?.request == trace.requestID
+            trace.finish(.cancelled, detail: known ? cancelDetail(for: trace.requestID) : ["cancel_by": DictationCancelSource.taskCancelled.rawValue])
+            return
+        }
+        let nsError = error as NSError
+        let code = FailureCode(rawValue: failure.rawValue) ?? .unknown
+        if trace.lastStage == .transcribing {
+            KeyboardDiagnosticsLog.record(DiagnosticsEvents.transcriptionFailed(
+                request: trace.requestID,
+                model: engine.identifier,
+                durationMs: Self.milliseconds(since: startedAt),
+                failure: code,
+                domain: nsError.domain,
+                code: nsError.code
+            ))
+        }
+        trace.finish(.failed, detail: ["failure": code.rawValue, "domain": nsError.domain, "code": String(nsError.code)])
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant?) -> Int {
+        guard let start else { return 0 }
+        return Int((ContinuousClock.now - start).totalSeconds * 1_000)
+    }
+
     private func isRecordingSessionCancelled(requestID: UUID) -> Bool {
         if activeSession?.requestID == requestID, activeSession?.phase == .cancelled {
             return true
@@ -7914,22 +8886,10 @@ final class DictationCoordinator {
         }
     }
 
-    private func releaseRealtimeEngineSession() {
-        if let token = realtimeEngineSessionID {
-            realtimeEngineSessionID = nil
-            Task { [engine] in await engine.cancelRealtimeSession(token) }
-        }
-    }
-
     private func cleanupRealtimeDictationRecorder() {
-        releaseRealtimeEngineSession()
         realtimeDictationRecorder?.cancel()
         realtimeDictationRecorder = nil
-        realtimeDictationBufferPipe?.finish()
-        realtimeDictationBufferPipe = nil
-        realtimeDictationProcessingTask?.cancel()
-        realtimeDictationProcessingTask = nil
-        isRealtimeDictationSessionActive = false
+        abandonRealtimeDictationStream()
         if let realtimeDictationChunksDirectory {
             try? FileManager.default.removeItem(at: realtimeDictationChunksDirectory)
         }
@@ -8127,6 +9087,9 @@ final class OfflineTranscriptionJobControl<Output: Sendable>: @unchecked Sendabl
 
 extension DictationCoordinator: ModelBackgroundDownloadServiceDelegate {
     func modelBackgroundDownloadDidUpdate(model: LocalTranscriptionModel, progress: Double, detail: String, transfer: ModelDownloadProgressSnapshot?) {
+        if model == .parakeetRealtimeEou120m, isLivePreviewModelDownloading {
+            livePreviewDownloadProgress = progress
+        }
         guard selectedTranscriptionModel == model else { return }
         modelPreparation = ModelPreparationState(
             phase: .downloading,
@@ -8138,6 +9101,7 @@ extension DictationCoordinator: ModelBackgroundDownloadServiceDelegate {
     }
 
     func modelBackgroundDownloadDidFinish(model: LocalTranscriptionModel) {
+        if model == .parakeetRealtimeEou120m, isLivePreviewModelDownloading { finishLivePreviewDownload() }
         refreshDownloadedModels()
         publishKeyboardModelCatalog()
         guard selectedTranscriptionModel == model else { return }
@@ -8151,6 +9115,7 @@ extension DictationCoordinator: ModelBackgroundDownloadServiceDelegate {
     }
 
     func modelBackgroundDownloadDidFail(model: LocalTranscriptionModel, message: String) {
+        if model == .parakeetRealtimeEou120m, isLivePreviewModelDownloading { finishLivePreviewDownload() }
         refreshDownloadedModels()
         publishKeyboardModelCatalog()
         guard selectedTranscriptionModel == model else { return }

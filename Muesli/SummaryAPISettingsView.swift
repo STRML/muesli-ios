@@ -9,7 +9,7 @@ struct SummaryAPISettingsView: View {
     init(backend: MeetingSummaryBackend) {
         self.backend = backend
         _apiKey = State(initialValue: MeetingSummaryClient.storedAPIKey(for: backend))
-        _model = State(initialValue: MuesliPreferences.summaryModel(for: backend))
+        _model = State(initialValue: MuesliPreferences.model(for: backend))
     }
 
     var body: some View {

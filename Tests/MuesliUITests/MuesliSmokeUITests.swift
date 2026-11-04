@@ -125,6 +125,7 @@ final class MuesliSmokeUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["islandPreview.ready"].waitForExistence(timeout: 15),
                       app.staticTexts["islandPreview.failure"].exists
                         ? app.staticTexts["islandPreview.failure"].label : "Island preview did not become ready")
+        let fixtureReady = Date()
         XCUIDevice.shared.press(.home)
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         // Activity.request succeeding does not mean SpringBoard has rendered the
@@ -133,22 +134,19 @@ final class MuesliSmokeUITests: XCTestCase {
             .matching(NSPredicate(format: "label == %@", "Muesli microphone")).firstMatch
         XCTAssertTrue(microphone.waitForExistence(timeout: 30), "Dynamic Island content did not render")
         captureActionButton(springboard, name: "Dynamic Island speech input")
-        microphone.press(forDuration: 1)
-        XCTAssertTrue(springboard.staticTexts["Listening"].waitForExistence(timeout: 30),
-                      "Dynamic Island did not expand to show Listening")
+        attachText(springboard.debugDescription, name: "SpringBoard before island press")
+        XCTAssertTrue(expandIsland(springboard, showing: springboard.staticTexts["Listening"], since: fixtureReady),
+                      "The expanded Live Activity never showed Listening")
         captureActionButton(springboard, name: "Dynamic Island expanded dictation")
         XCTAssertTrue(springboard.buttons["Stop keyboard dictation recording"].exists)
         try await Task.sleep(for: .seconds(6))
         captureActionButton(springboard, name: "Dynamic Island returned to quiet")
         springboard.buttons["Stop keyboard dictation recording"].tap()
-        let transcribing = springboard.staticTexts["Transcribing"]
-        if !transcribing.waitForExistence(timeout: 5) {
-            // SpringBoard may collapse the expanded presentation after an intent.
-            // Reopen it rather than waiting for expanded-only text in compact UI.
-            XCTAssertTrue(microphone.waitForExistence(timeout: 30))
-            microphone.press(forDuration: 1)
-        }
-        XCTAssertTrue(transcribing.waitForExistence(timeout: 30), "Stop intent did not produce the processing state")
+        // The Stop intent reaches the app through the system's
+        // BackgroundShortcutRunner. On CI that hop took 1.4-3.5 s in 18 runs and
+        // 6.8 s once, when the runner launched cold. The fixture holds
+        // Transcribing for 7 s after the intent lands, so 15 s still sees it.
+        XCTAssertTrue(springboard.staticTexts["Transcribing"].waitForExistence(timeout: 15))
         XCTAssertFalse(springboard.staticTexts["Listening"].exists)
         captureActionButton(springboard, name: "Dynamic Island processing after recording")
         XCTAssertFalse(springboard.buttons["Stop keyboard dictation recording"].exists)
@@ -175,14 +173,48 @@ final class MuesliSmokeUITests: XCTestCase {
         app.alerts["Copied to clipboard"].buttons["OK"].tap()
     }
 
+    private func attachText(_ text: String, name: String) {
+        let attachment = XCTAttachment(string: text)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    /// Long-presses the Dynamic Island and waits for the expanded Live Activity to show `content`.
+    ///
+    /// On CI SpringBoard sometimes grows the island to its expanded shape but
+    /// never draws the extension's view: the island stays a blank pill and its
+    /// accessibility container has no children. Pressing again never recovers
+    /// it, so there is one attempt. A blank island attaches a screenshot and the
+    /// SpringBoard tree, and CI keeps the renderer's logs to trace it further.
+    private func expandIsland(_ springboard: XCUIApplication, showing content: XCUIElement, since fixtureReady: Date) -> Bool {
+        let elapsed = Int(Date().timeIntervalSince(fixtureReady))
+        let shown = XCTContext.runActivity(named: "Island expand, \(elapsed)s after the fixture was ready") { _ in
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1)
+            return content.waitForExistence(timeout: 15)
+        }
+        if !shown {
+            captureActionButton(springboard, name: "Dynamic Island blank after expand")
+            attachText(springboard.debugDescription, name: "SpringBoard after island expand")
+        }
+        return shown
+    }
+
     func testSettingsOpensActionButtonConfiguration() {
         let app = launchApp()
         let settings = app.buttons["tab.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
         settings.tap()
 
-        let actionButton = app.staticTexts["Action Button"].firstMatch
+        // The Action Button entry lives in Voice Notes; the Settings list has no card of its own for it.
+        // Scoped to the scroll view so the Voice Notes tab-bar label cannot match.
+        let voiceNotes = app.scrollViews.staticTexts["Voice Notes"].firstMatch
+        XCTAssertTrue(voiceNotes.waitForExistence(timeout: 5))
+        voiceNotes.tap()
+
+        let actionButton = app.scrollViews.staticTexts["Action Button"].firstMatch
         XCTAssertTrue(actionButton.waitForExistence(timeout: 5))
+        for _ in 0..<4 where !actionButton.isHittable { app.swipeUp() }
         XCTAssertTrue(actionButton.isHittable)
         captureActionButton(app, name: "Settings Action Button entry")
         actionButton.tap()
@@ -377,6 +409,47 @@ final class MuesliSmokeUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Start a new meeting"].waitForExistence(timeout: 5))
     }
 
+    func testThePhoneShellHasNoSidebar() {
+        let app = launchApp()
+
+        XCTAssertTrue(app.buttons["tab.settings"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Open sidebar"].exists)
+        XCTAssertFalse(app.staticTexts["Pin up to 3 sections"].exists)
+    }
+
+    func testSwipingSidewaysDoesNotChangeTabs() {
+        let app = launchApp()
+
+        XCTAssertTrue(app.staticTexts["Start Quick Note"].waitForExistence(timeout: 8))
+        app.swipeLeft()
+        XCTAssertTrue(app.staticTexts["Start Quick Note"].exists, "a sideways swipe moved off Voice Notes")
+        XCTAssertFalse(app.staticTexts["Start a new meeting"].exists)
+    }
+
+    func testBackSwipeInADeepSettingsScreenGoesBackInsteadOfLeavingSettings() {
+        let app = launchApp()
+
+        XCTAssertTrue(app.buttons["tab.settings"].waitForExistence(timeout: 8))
+        app.buttons["tab.settings"].tap()
+        let about = app.staticTexts["About"]
+        for _ in 0..<5 where !about.exists {
+            app.swipeUp()
+        }
+        about.tap()
+        XCTAssertTrue(app.staticTexts["OPEN SOURCE LIBRARIES"].waitForExistence(timeout: 5)
+                      || app.staticTexts["About"].waitForExistence(timeout: 5))
+
+        // The iOS back gesture starts at the left edge.
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+        let settingsListHeader = app.staticTexts["Voice notes, meetings, local models, and privacy."]
+        XCTAssertFalse(settingsListHeader.exists, "the About screen did not open")
+        start.press(forDuration: 0.1, thenDragTo: end)
+
+        XCTAssertTrue(settingsListHeader.waitForExistence(timeout: 5), "the swipe did not go back to the Settings list")
+        XCTAssertFalse(app.staticTexts["Start a new meeting"].exists, "the swipe moved to the Meetings tab")
+    }
+
     func testSettingsPrioritizeCoreWorkflowsAndAboutListsOpenSourceLibraries() {
         let app = launchApp()
 
@@ -404,6 +477,36 @@ final class MuesliSmokeUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["WhisperKit"].exists)
         XCTAssertTrue(app.staticTexts["TelemetryDeck Swift SDK"].exists)
         XCTAssertTrue(app.staticTexts["SQLite"].exists)
+    }
+
+    func testSettingsToggleRowIsOneVoiceOverElementThatStillToggles() {
+        let app = launchApp()
+
+        XCTAssertTrue(app.buttons["tab.settings"].waitForExistence(timeout: 8))
+        app.buttons["tab.settings"].tap()
+        let dictionary = app.scrollViews.staticTexts["Dictionary"].firstMatch
+        for _ in 0..<4 where !dictionary.exists || !dictionary.isHittable {
+            app.swipeUp()
+        }
+        dictionary.tap()
+
+        // One element for the row: it spans the whole row and its label is the title and the detail. The switch
+        // inside it still reports and flips the value.
+        let title = "Remove Filler Words"
+        let detail = "Remove common speech fillers before voice notes and meeting transcripts are saved."
+        let row = app.switches["\(title). \(detail)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(row.frame.width, 250, "the combined element covers the row, not just the switch")
+        let before = row.value as? String
+        let control = app.switches.matching(NSPredicate(format: "label == %@", "\(title). \(detail)")).element(boundBy: 1)
+        XCTAssertTrue(control.exists)
+        control.tap()
+        XCTAssertNotEqual(row.value as? String, before, "tapping the switch did not flip the row's value")
+
+        // The back control says where it goes and is a full-size tap target.
+        let back = app.buttons["Back to Settings"]
+        XCTAssertTrue(back.exists)
+        XCTAssertGreaterThanOrEqual(back.frame.height, 44)
     }
 
     func testModelsSettingsPrepareAutomaticallyWithoutPersistentPrepareButton() {

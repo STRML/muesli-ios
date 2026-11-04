@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 @preconcurrency import WhisperKit
 
@@ -31,7 +32,7 @@ actor WhisperKitTranscriptionRuntime {
 
         progress?(0.94, "Optimizing WhisperKit for this iPhone...")
         #if DEBUG
-        let validationLogging = Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev"
+        let validationLogging = Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev"
             && ProcessInfo.processInfo.arguments.contains("--muesli-validate-models")
         if validationLogging {
             Logging.shared.loggingCallback = { print("MUESLI_WHISPER \($0)") }
@@ -48,26 +49,73 @@ actor WhisperKitTranscriptionRuntime {
             ),
             logLevel: validationLogging ? .debug : .info
         )
+        // SuspendingClock stops while the app is suspended, so a load that straddles a backgrounding reports
+        // the time it spent running. WhisperKit's own timings are wall-clock and can include the suspension.
+        let loadStart = SuspendingClock.now
+        let wallStart = Date()
         // This marker certifies downloaded files, not device optimization.
         // Keep completed assets on failure so retrying does not redownload them.
-        let prepared = try await WhisperKit(configuration)
+        let kit = try await WhisperKit(configuration)
         try Task.checkCancellation()
-        whisperKit = prepared
+        whisperKit = kit
         loadedVariant = variant
+        Self.recordLoadTimings(
+            variant: variant, kit: kit,
+            total: SuspendingClock.now - loadStart, wall: Date().timeIntervalSince(wallStart)
+        )
         progress?(1, "Whisper model ready")
     }
 
-    func transcribe(audioURL: URL) async throws -> String {
+    /// Specialization is the Neural Engine compile. It is slow when the system's cache for this model is cold
+    /// (after a reboot, an OS update or a cache purge) and near zero when it is warm, so the diagnostics log
+    /// shows which of the two a slow launch was.
+    private static func recordLoadTimings(variant: String, kit: WhisperKit, total: Duration, wall: TimeInterval) {
+        let timings = kit.currentTimings
+        func seconds(_ value: Double) -> String { String(format: "%.2f", value) }
+        KeyboardDiagnosticsLog.record("whisper.loaded", [
+            "variant": variant,
+            "total_s": seconds(Double(total.components.seconds) + Double(total.components.attoseconds) / 1e18),
+            "wall_s": seconds(wall),
+            "encoder_load_s": seconds(timings.encoderLoadTime),
+            "encoder_specialization_s": seconds(timings.encoderSpecializationTime),
+            "decoder_load_s": seconds(timings.decoderLoadTime),
+            "decoder_specialization_s": seconds(timings.decoderSpecializationTime),
+        ])
+    }
+
+    /// What WhisperKit heard in one file, with the language it decoded in and the segment timing the silence guard
+    /// needs to tell a phrase the speaker said from one the model invented over silence.
+    struct Transcription: Sendable {
+        let text: String
+        let language: String
+        let segments: [HallucinatedTailFilter.Segment]
+    }
+
+    func transcribe(audioURL: URL) async throws -> Transcription {
         guard let whisperKit else {
             throw WhisperKitRuntimeError.notLoaded
         }
         try Task.checkCancellation()
-        let results = try await whisperKit.transcribe(audioPath: audioURL.path)
+        let seconds = Self.duration(of: audioURL)
+        let options = WhisperKitDecodingOptions.options(forAudioSeconds: seconds)
+        let results = try await whisperKit.transcribe(audioPath: audioURL.path, decodeOptions: options)
         try Task.checkCancellation()
-        return results
-            .map(\.text)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Transcription(
+            text: results
+                .map(\.text)
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            language: results.first?.language ?? "en",
+            // Without timestamp tokens a segment's times are the window's, not the speech's.
+            segments: options.withoutTimestamps ? [] : results.flatMap(\.segments).map {
+                HallucinatedTailFilter.Segment(text: $0.text, start: TimeInterval($0.start), end: TimeInterval($0.end))
+            }
+        )
+    }
+
+    private static func duration(of audioURL: URL) -> TimeInterval? {
+        guard let file = try? AVAudioFile(forReading: audioURL), file.fileFormat.sampleRate > 0 else { return nil }
+        return Double(file.length) / file.fileFormat.sampleRate
     }
 
     func unload() async {

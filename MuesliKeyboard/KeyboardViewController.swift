@@ -2,12 +2,13 @@ import SwiftUI
 import UIKit
 
 final class KeyboardViewController: UIInputViewController {
-    private let controller = KeyboardController()
+    private let controller = KeyboardController(surfaceDefaults: .standard)
     private var hostingController: UIHostingController<KeyboardRootView>?
     private let launchSnapshotView = UIImageView()
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var hasEnteredAppearance = false
     private var isKeyboardPresented = false
+    private var inputModeObserver: NSObjectProtocol?
     private var hasActivatedKeyboardRuntime = false
     private var appearanceGuard = MuesliKeyboardAppearanceGuard()
     private var stableGeometryFrameCount = 0
@@ -17,6 +18,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+
+        // The Record key is this keyboard's dictation. UIKit documents that setting this disables the system
+        // dictation key under the keyboard, which when started here runs against ours and leaves both stuck.
+        hasDictationKey = true
 
         // Keep UIKit's system-created input view, but declare the keyboard's
         // settled height before its first presentation. The host temporarily
@@ -46,8 +51,28 @@ final class KeyboardViewController: UIInputViewController {
                 self?.textDocumentProxy.deleteBackward()
             }
         }
+        // Dictated words are typed into the field as marked text while you speak; see KeyboardLiveTyper.
+        controller.liveTypingHost = ProxyLiveTypingHost { [weak self] in self?.textDocumentProxy }
+        controller.textContextProvider = { [weak self] in
+            KeyboardTextContext(
+                selectedText: self?.textDocumentProxy.selectedText,
+                textBeforeCursor: self?.textDocumentProxy.documentContextBeforeInput
+            )
+        }
+        let typingDocument = controller.typing.document
+        typingDocument.beforeReader = { [weak self] in self?.textDocumentProxy.documentContextBeforeInput }
+        typingDocument.afterReader = { [weak self] in self?.textDocumentProxy.documentContextAfterInput }
+        // Not `textDocumentProxy.documentIdentifier`: that getter traps while the host has no document yet.
+        typingDocument.identifierReader = { [weak self] in
+            self.flatMap { TypingDocumentIdentity.read(from: $0.textDocumentProxy as AnyObject) }
+        }
+        typingDocument.selectionReader = { [weak self] in self?.textDocumentProxy.selectedText }
         controller.inputModeSwitcher = { [weak self] in
             self?.advanceToNextInputMode()
+        }
+        controller.inputModeListPresenter = { [weak self] view, event in
+            guard let event else { return }
+            self?.handleInputModeList(from: view, with: event)
         }
         controller.keyboardDismisser = { [weak self] in
             self?.dismissKeyboard()
@@ -91,6 +116,9 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         appearanceGuard.beginAppearance()
+        // The layout is chosen here, before the launch snapshot is drawn, and nowhere else: a change in Settings
+        // shows the next time the keyboard opens. Without Full Access this read fails and the keyboard is Full.
+        controller.loadTypingSettings(appliesLayout: true)
         controller.isLaunchSettled = false
         controller.prepareInitialPresentationState()
         refreshLaunchSnapshot()
@@ -98,6 +126,11 @@ final class KeyboardViewController: UIInputViewController {
 
         super.viewWillAppear(animated)
 
+        refreshTypingTraits()
+        controller.typing.loadLexicon(from: self)
+
+        controller.systemDictationEnabled = SystemDictation.isEnabled
+        observeSystemDictation()
         isKeyboardPresented = true
         hasEnteredAppearance = true
         hasActivatedKeyboardRuntime = false
@@ -117,6 +150,17 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        refreshSystemGlobeNeed()
+    }
+
+    /// `needsInputModeSwitchKey` can change with a hardware keyboard, rotation or a new device state.
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        refreshSystemGlobeNeed()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
 
@@ -127,6 +171,23 @@ final class KeyboardViewController: UIInputViewController {
               laidOutWidth > 0,
               abs(laidOutWidth - launchSnapshotWidth) > 1 else { return }
         refreshLaunchSnapshot()
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        refreshTypingTraits()
+        controller.liveTypingHostDidChange()
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        refreshTypingTraits()
+        controller.liveTypingHostDidChange()
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        controller.typing.releaseMemory()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -140,10 +201,50 @@ final class KeyboardViewController: UIInputViewController {
         launchSnapshotView.isHidden = false
 
         controller.stopObservingSharedState()
+        if let inputModeObserver { NotificationCenter.default.removeObserver(inputModeObserver) }
+        inputModeObserver = nil
     }
 }
 
 private extension KeyboardViewController {
+    /// The mic iOS draws under the keyboard cannot be hidden, and tapping it while Muesli records leaves both
+    /// dictations stuck. When the system takes the input mode over, Muesli's dictation ends first.
+    func observeSystemDictation() {
+        guard inputModeObserver == nil else { return }
+        inputModeObserver = NotificationCenter.default.addObserver(
+            forName: UITextInputMode.currentInputModeDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, SystemDictation.isDictationMode(self.textInputMode) else { return }
+                self.controller.systemDictationDidStart()
+            }
+        }
+    }
+
+    /// Traits can arrive late or change when focus moves to another field, so they are re-read on every host
+    /// change instead of once at launch. The host's keyboard appearance picks light or dark for the whole panel.
+    func refreshTypingTraits() {
+        let proxy = textDocumentProxy
+        controller.typing.setDocumentLanguage(proxy.documentInputMode?.primaryLanguage)
+        controller.typing.hostDidChange(traits: proxy)
+        let style: UIUserInterfaceStyle = switch controller.typing.state.traits.appearance {
+        case .dark: .dark
+        case .light: .light
+        case .unspecified: .unspecified
+        }
+        hostingController?.overrideUserInterfaceStyle = style
+        refreshSystemGlobeNeed()
+    }
+
+    /// Our globe appears only when the system says it draws none. The value is only reliable once the view is in
+    /// a window, so it is read from appearance on, and the launch snapshot is redrawn when the answer moves it.
+    func refreshSystemGlobeNeed() {
+        guard isViewLoaded, controller.typing.setNeedsInputModeSwitchKey(needsInputModeSwitchKey) else { return }
+        if isKeyboardPresented, !launchSnapshotView.isHidden { refreshLaunchSnapshot() }
+    }
+
     static let settledHeightTolerance: CGFloat = 1
     static let requiredStableGeometryFrames = 2
 

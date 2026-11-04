@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 @MainActor
 @Observable
@@ -9,6 +10,8 @@ final class KeyboardController {
     private static let staleTranscribingInterval: TimeInterval = 120
     private let store: SharedStore
     private let eventBus: any CrossProcessEventStreaming
+    /// Whether dictation can start, and the truthful state to show (see `KeyboardReadinessModel`).
+    let readinessModel: KeyboardReadinessModel
     private let setupVerificationStore: SetupVerificationStore
     private let handoffRecoveryPolicy = KeyboardHandoffRecoveryPolicy.keyboardDefaults
     private var eventObservationTask: Task<Void, Never>?
@@ -17,7 +20,13 @@ final class KeyboardController {
     var currentFullAccess: (() -> Bool)?
     private var latestResultID: UUID?
     private var preparedRequest: DictationRequest?
-    private var activeRequestID: UUID?
+    private var activeRequestID: UUID? {
+        didSet { if activeRequestID == nil { activeRewrite = nil } }
+    }
+    /// The text a voice edit is working on, while its spoken instruction is being recorded and rewritten.
+    private(set) var activeRewrite: RewriteContext?
+    /// What the last rewrite replaced, so the user can take it back. Retired by typing or a new dictation.
+    private(set) var lastRewrite: RewriteUndo?
     private var recoveryRequestID: UUID?
     private var latestHandoffState: KeyboardHandoffState?
     private var latestRuntimeStatus: KeyboardRuntimeStatus?
@@ -25,39 +34,189 @@ final class KeyboardController {
     private var completedClipboardRequestIDs = Set<UUID>()
     private var cancelledRequestIDs = Set<UUID>()
     private var pendingCancellationIDs = Set<UUID>()
+    /// The request whose stop is on its way to the app, so a second tap on the pill or the Record key sends no
+    /// second stop. It names a request, so the next dictation is unaffected.
+    private var pendingStopID: UUID?
     private var isBlockedByAppVoiceNote = false
+    /// Names the next readiness trip in the log. A new one after each tap.
+    private var prepareTripID = UUID()
     /// Tracked separately from `latestHandoffState`, which `refreshLatestDictation`
     /// overwrites before `apply(handoffState:)` runs -- comparing against it
     /// there always says "unchanged".
-    private var lastRecordedHandoff: (requestID: UUID, phase: KeyboardHandoffPhase)?
+    private var lastRecordedHandoff: HandoffMark?
+    private struct HandoffMark: Equatable {
+        let requestID: UUID
+        let phase: KeyboardHandoffPhase
+    }
     private var lastLevelFreshness: Bool?
     private var pendingModelRawValue: String?
     private var hasOpenAccessForSetup = false
 
     var statusText = "Record a voice note first"
     var hasLatestDictation = false
-    var dictationPhase: DictationPhase = .idle
+    var dictationPhase: DictationPhase = .idle {
+        didSet {
+            // A running dictation owns the strip, so suggestions stop being computed or tappable.
+            typing.setSuggestionsSuspended(showsActiveWaveform)
+            // Taking the Type page back lasts for one dictation.
+            if dictationPhase != .recording, dictationPhase != .transcribing { holdsTypePageThisDictation = false }
+            // The preview's elapsed time counts from when this keyboard saw recording begin.
+            if dictationPhase == .recording, oldValue != .recording {
+                recordingStartedAt = Date()
+            } else if dictationPhase != .recording, dictationPhase != .transcribing {
+                recordingStartedAt = nil
+            }
+        }
+    }
+    private(set) var recordingStartedAt: Date?
     var launchURL: URL?
     var textInserter: (@MainActor (String) -> Void)?
     var textDeleter: (@MainActor (Int) -> Void)?
+    /// What the host field holds around the cursor, read when Quill is tapped and again before a rewrite is applied.
+    var textContextProvider: (@MainActor () -> KeyboardTextContext)?
+    /// The host field as live typing writes to it. Without one, the streaming words only show in the strip.
+    var liveTypingHost: LiveTypingHost? {
+        get { liveTyper.host }
+        set { liveTyper.host = newValue }
+    }
     var inputModeSwitcher: (@MainActor () -> Void)?
     var keyboardDismisser: (@MainActor () -> Void)?
+    /// `handleInputModeList(from:with:)`: the system keyboard picker. The event is optional only so tests can
+    /// call it; UIKit's own touch actions always carry one.
+    var inputModeListPresenter: (@MainActor (UIView, UIEvent?) -> Void)?
     var liveTranscript = ""
+    /// The app marks the final text it is about to deliver; it is never shown as a preview.
+    private var liveTranscriptIsFinal = false
     var inputLevel = 0.0
     var isLaunchSettled = false
     var modelCatalog: KeyboardTranscriptionModelCatalog?
     var setupVerificationChallenge: KeyboardSetupVerificationChallenge?
     private var lastInsertedCharacterCount = 0
     private var canUseRuntimeStart = false
+    /// Types the streaming words into the host field as marked text while recording, when the host allows it.
+    @ObservationIgnored let liveTyper: KeyboardLiveTyper
+    /// Why a delivered result left the field as it was, for the status line.
+    private var deliveryNote: String?
+
+    /// Typing (layout, shift, suggestions). Dictation state stays here; the Type page only reads it.
+    let typing = KeyboardTypingModel()
+    /// The page the user chose. It lives here, not in a view, so a reopened keyboard and its launch snapshot come
+    /// up on the page it was left on, and switching pages never touches a running dictation.
+    /// Remembered in the keyboard's own defaults (not the shared store, which needs Full Access) so the next
+    /// launch opens on the page it was left on. Only a chosen page is stored, never one forced by setup verification.
+    var selectedSurface: TypingSurface {
+        didSet {
+            // Minimal has no Type page to choose, so it must not overwrite the page Full remembered.
+            guard selectedSurface != oldValue, layout.offersTypePage else { return }
+            surfaceDefaults?.set(selectedSurface.rawValue, forKey: Self.selectedSurfaceDefaultsKey)
+        }
+    }
+    static let selectedSurfaceDefaultsKey = "keyboard.selectedSurface"
+    @ObservationIgnored private let surfaceDefaults: UserDefaults?
+    var surface: TypingSurface {
+        TypingSurface.resolve(
+            layout: layout,
+            selected: selectedSurface,
+            hasPendingSetupVerification: hasPendingSetupVerification,
+            phase: pillPhase,
+            holdsTypePage: holdsTypePageThisDictation || !showsDictatePanelWhileRecording
+        )
+    }
+    /// The Settings choice to let Full switch to the Dictate panel for a dictation. Off keeps the Type page, which
+    /// is what holding it does for one dictation.
+    private(set) var showsDictatePanelWhileRecording = false
+    /// The user tapped ABC while Full was showing the Dictate page for a dictation: the Type page stays for the rest
+    /// of that dictation and the next one switches again. Never written anywhere; it ends with the dictation.
+    private(set) var holdsTypePageThisDictation = false
+
+    /// The ABC key on the Dictate page. A plain page choice (remembered like any), and when a dictation is on
+    /// screen it is also held for the rest of that dictation, so the page does not jump back under the thumb.
+    func showTypePage() {
+        guard layout.offersTypePage else { return }
+        selectedSurface = .type
+        if dictationPhase == .recording || dictationPhase == .transcribing { holdsTypePageThisDictation = true }
+    }
+    /// The layout the keyboard is showing: Full until an appearance reads another from the shared store. It
+    /// changes only at an appearance, never while the keyboard is up (`loadTypingSettings(appliesLayout:)`).
+    private(set) var layout: KeyboardLayout = .fallback
+    var recordKeyMode: TypingRecordKey.Mode {
+        TypingRecordKey.mode(opensMuesli: opensMuesliFromPrimaryButton, hasLaunchURL: effectiveLaunchURL != nil)
+    }
+
+    /// The clock the readiness checks use. A test moves it; the extension never touches it.
+    var now: () -> Date {
+        get { readinessModel.now }
+        set { readinessModel.now = newValue }
+    }
+
+    var readiness: KeyboardReadiness { readinessModel.readiness }
+
+    /// A live app owns a recording but no audio has arrived for a while: what is on screen is not known to be true.
+    /// Stop, insert and the waveform give way to a way back to Muesli, and Cancel works without the app.
+    var isConnectionLost: Bool { readiness.state == .connectionLost }
+    var readinessPresentation: KeyboardReadinessPresentation { readinessModel.presentation }
+
+    /// Where Record sends the user. When the app is not ready it is a prepare trip: load the model, then say when
+    /// to come back. A start request there would only hang.
+    var effectiveLaunchURL: URL? {
+        if isConnectionLost { return openAppURL }
+        return readiness.recordAction == .openAppToPrepare ? prepareURL : launchURL
+    }
+
+    private var prepareURL: URL? {
+        Self.appURL(
+            host: MuesliAppConstants.prepareHost,
+            queryItems: [URLQueryItem(name: MuesliAppConstants.tripQueryItem, value: prepareTripID.uuidString)]
+        )
+    }
+
+    /// Opens the app and nothing else, for the way out of a state that has stalled.
+    var openAppURL: URL? {
+        Self.appURL(host: MuesliAppConstants.openHost)
+    }
+
+    private static func appURL(host: String, queryItems: [URLQueryItem]? = nil) -> URL? {
+        var components = URLComponents()
+        components.scheme = MuesliAppConstants.urlScheme
+        components.host = host
+        components.queryItems = queryItems
+        return components.url
+    }
 
     init(
         store: SharedStore? = nil,
         eventBus: any CrossProcessEventStreaming = DarwinCrossProcessEventBus.shared,
-        setupVerificationStore: SetupVerificationStore = SetupVerificationStore()
+        setupVerificationStore: SetupVerificationStore = SetupVerificationStore(),
+        liveTypingScheduler: LiveTypingScheduler = .system,
+        surfaceDefaults: UserDefaults? = nil
     ) {
+        self.surfaceDefaults = surfaceDefaults
+        selectedSurface = TypingSurface.atLaunch(
+            layout: .fallback,
+            stored: surfaceDefaults?.string(forKey: Self.selectedSurfaceDefaultsKey),
+            hasPendingSetupVerification: false,
+            phase: .idle
+        )
+        liveTyper = KeyboardLiveTyper(scheduler: liveTypingScheduler)
         self.eventBus = eventBus
-        self.store = store ?? SharedStore(eventPoster: eventBus)
+        let resolvedStore = store ?? SharedStore(eventPoster: eventBus)
+        self.store = resolvedStore
+        readinessModel = KeyboardReadinessModel(store: resolvedStore)
         self.setupVerificationStore = setupVerificationStore
+        typing.document.inserter = { [weak self] in self?.insertTypedText($0) }
+        typing.document.backspacer = { [weak self] in self?.deleteTypedBackward() }
+        readinessModel.hasFullAccess = { [weak self] in
+            guard let self else { return false }
+            return self.currentFullAccess?() ?? self.hasOpenAccessForSetup
+        }
+    }
+
+    static let unreachableAppMessage = "Couldn't reach Muesli. Open the app."
+
+    /// A shared-store error usually means Full Access is off. When it is on, asking for it again is wrong:
+    /// the App Group is unreachable for another reason, and opening the app is what can fix it.
+    private func sharedStoreFailureMessage(withoutFullAccess: String = "Enable Full Access") -> String {
+        (currentFullAccess?() ?? hasOpenAccessForSetup) ? Self.unreachableAppMessage : withoutFullAccess
     }
 
     var hasPendingSetupVerification: Bool {
@@ -70,10 +229,18 @@ final class KeyboardController {
             : "Proves Keyboard • Full Access still off"
     }
 
-    var showsLiveTranscript: Bool {
-        activeRequestID != nil
-            && !liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && [.recording, .transcribing].contains(dictationPhase)
+    /// The streaming words shown while recording, dimmed while the final pass runs. Display only: live typing into
+    /// the field is `liveTyper`'s job, and only a delivered result is ever handed to `textInserter`. While the words
+    /// are being typed into the field the field is the preview, and the strip stays out of the way.
+    var livePreview: KeyboardLivePreview? {
+        guard activeRequestID != nil, !liveTyper.isWritingToField else { return nil }
+        return KeyboardLivePreview.make(
+            isRecording: dictationPhase == .recording,
+            isTranscribing: dictationPhase == .transcribing,
+            isRewriting: activeRewrite != nil,
+            text: liveTranscript,
+            isFinal: liveTranscriptIsFinal
+        )
     }
 
     var primaryButtonTitle: String {
@@ -86,12 +253,12 @@ final class KeyboardController {
             "Waiting for Muesli"
         case .openMuesliRequested:
             "Open Muesli"
+        case .prepareMuesli:
+            readinessPresentation.recordTitle
         case .stop:
             "Stop"
         case .transcribing:
             "Transcribing"
-        case .inserted:
-            "Inserted"
         case .record:
             "Record"
         }
@@ -107,19 +274,15 @@ final class KeyboardController {
             "hourglass"
         case .openMuesliRequested:
             "arrow.up.forward.app"
+        case .prepareMuesli:
+            readinessPresentation.recordSymbol
         case .stop:
             "stop.fill"
         case .transcribing:
             "waveform"
-        case .inserted:
-            "checkmark"
         case .record:
             "mic.fill"
         }
-    }
-
-    var stylesPrimaryButtonAsStop: Bool {
-        primaryButtonRole == .stop
     }
 
     var primaryButtonRole: KeyboardPrimaryButtonRole {
@@ -130,8 +293,15 @@ final class KeyboardController {
             return .openMuesliRecovery
         }
 
-        if latestHandoffState.map({ [.stopRequested, .cancelRequested].contains($0.phase) }) == true {
+        if isStopOrCancelRequested {
             return .waitingForMuesli
+        }
+
+        if isConnectionLost {
+            return .openMuesliRecovery
+        }
+        if isIdleForPrimaryButton, readiness.recordAction == .openAppToPrepare {
+            return .prepareMuesli
         }
 
         return switch dictationPhase {
@@ -149,14 +319,26 @@ final class KeyboardController {
     }
 
     var isPrimaryButtonDisabled: Bool {
-        isBlockedByAppVoiceNote || recoveryRequestID == nil && (
+        guard !isConnectionLost else { return false }
+        return isBlockedByAppVoiceNote || recoveryRequestID == nil && (
             dictationPhase == .transcribing
-            || latestHandoffState.map({ [.stopRequested, .cancelRequested].contains($0.phase) }) == true
+            || isStopOrCancelRequested
         )
     }
 
-    var canInsertLatest: Bool {
-        hasLatestDictation && activeRequestID == nil
+    var canUndoRewrite: Bool { lastRewrite != nil }
+
+    /// The app has a Custom LLM, so the Quill key can work.
+    var canRewrite: Bool {
+        latestRuntimeStatus?.rewriteAvailable == true
+    }
+
+    /// Remote processing is on in the app but this keyboard has no Full Access, so dictations stay on the phone.
+    var remoteProcessingBanner: String? {
+        RemoteTranscriptionPolicy.keyboardBanner(
+            remoteProcessingEnabled: latestRuntimeStatus?.remoteProcessingEnabled == true,
+            hasFullAccess: hasOpenAccessForSetup
+        )
     }
 
     var showsActiveWaveform: Bool {
@@ -172,8 +354,55 @@ final class KeyboardController {
     }
 
     var canCancelActiveDictation: Bool {
-        [.requested, .recording, .transcribing].contains(dictationPhase)
-            && !(activeRequestID.map { pendingCancellationIDs.contains($0) } ?? false)
+        showsActiveWaveform && !(activeRequestID.map { pendingCancellationIDs.contains($0) } ?? false)
+    }
+
+    /// What the status line says when nothing is happening.
+    private var idleStatusText: String { hasLatestDictation ? "Latest ready" : "Ready" }
+
+    /// The active request's first eight characters for the diagnostics log, or "none".
+    private var activeShortID: String { activeRequestID?.shortLogID ?? "none" }
+
+    private var isStopOrCancelRequested: Bool {
+        latestHandoffState.map { [.stopRequested, .cancelRequested].contains($0.phase) } == true
+    }
+
+    private var isStopPending: Bool {
+        activeRequestID != nil && pendingStopID == activeRequestID
+    }
+
+    private var isCancelPending: Bool {
+        activeRequestID.map { pendingCancellationIDs.contains($0) } ?? false
+    }
+
+    private static let settledPillPhases: [KeyboardHandoffPhase: TypingPillPhase] = [
+        .copyRequired: .copyRequired,
+        .cancelled: .cancelled,
+    ]
+
+    private var pillPhase: TypingPillPhase {
+        switch dictationPhase {
+        case .idle:
+            Self.settledPillPhases[latestHandoffState?.phase ?? .idle] ?? .idle
+        case .requested: .requested
+        case .recording: .recording
+        case .transcribing: .transcribing
+        case .finished: .inserting
+        case .failed: .failed
+        }
+    }
+
+    /// Whether the wide pill in the strip stops and saves the dictation right now: while it records, and not
+    /// once a stop or a cancel is on its way.
+    var canStopFromStatusPill: Bool {
+        !isConnectionLost && TypingStripPill.isTappable(phase: pillPhase, stopRequested: isStopPending, cancelRequested: isCancelPending)
+    }
+
+    /// A tap on the strip's pill: the Record key's stop, behind the pill's own guard.
+    func stopFromStatusPill() {
+        refreshLatestDictation()
+        guard canStopFromStatusPill else { return }
+        stopActiveDictation()
     }
 
     var selectedTranscriptionModel: KeyboardTranscriptionModelOption? {
@@ -199,33 +428,52 @@ final class KeyboardController {
     }
 
     var settingsURL: URL? {
-        var components = URLComponents()
-        components.scheme = MuesliAppConstants.urlScheme
-        components.host = MuesliAppConstants.settingsHost
-        return components.url
+        Self.appURL(host: MuesliAppConstants.settingsHost)
+    }
+
+    private var isIdleForPrimaryButton: Bool {
+        dictationPhase == .idle
+            || dictationPhase == .finished
+            || dictationPhase == .failed
+            || (dictationPhase == .requested && activeRequestID == nil)
+    }
+
+    /// Not ready to dictate: the app has to load, or finish something, before a start request could work.
+    private var readinessSendsTheUserToTheApp: Bool {
+        [.openAppToPrepare, .openAppToRecover].contains(readiness.recordAction)
     }
 
     var opensMuesliFromPrimaryButton: Bool {
         !isBlockedByAppVoiceNote
             && (recoveryRequestID != nil
-                || !canUseRuntimeStart
-                && (
-                    dictationPhase == .idle
-                        || dictationPhase == .finished
-                        || dictationPhase == .failed
-                        || (dictationPhase == .requested && activeRequestID == nil)
-                ))
+                || isConnectionLost
+                || (!canUseRuntimeStart || readinessSendsTheUserToTheApp) && isIdleForPrimaryButton)
     }
 
     func primaryLaunchAction() {
         refreshLatestDictation()
         guard !isBlockedByAppVoiceNote else { return }
-        if recoveryRequestID != nil {
+        if recoveryRequestID != nil || isConnectionLost {
             statusText = "Opening Muesli"
+            return
+        }
+        if readiness.recordAction == .openAppToPrepare {
+            noteReadinessTrip()
             return
         }
 
         startDictation()
+    }
+
+    /// The tap that opens Muesli to get ready. No request is claimed: the app is not in a position to start one.
+    private func noteReadinessTrip() {
+        MuesliHaptics.dictationStart()
+        KeyboardDiagnosticsLog.record("intent.prepare", [
+            "readiness": readiness.state.code,
+            "action": readiness.recordAction.rawValue,
+        ])
+        prepareTripID = UUID()
+        statusText = "Opening Muesli"
     }
 
     func primaryAction() {
@@ -258,14 +506,14 @@ final class KeyboardController {
             }
 
             guard textInserter != nil else { return }
-            insertText(result.text)
+            insertDictatedText(result.text)
             insertedRequestIDs.insert(result.requestID)
             try store.acknowledgeKeyboardDelivery(for: result.requestID)
             latestResultID = result.id
             hasLatestDictation = true
             statusText = "Inserted"
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
         }
     }
 
@@ -282,7 +530,7 @@ final class KeyboardController {
             KeyboardDiagnosticsLog.record("model.select", ["model": model.rawValue])
         } catch {
             pendingModelRawValue = nil
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
         }
     }
 
@@ -291,6 +539,30 @@ final class KeyboardController {
         let request = DictationRequest()
         preparedRequest = request
         launchURL = makeLaunchURL(for: request)
+    }
+
+    /// The Quill key: record a spoken instruction and rewrite the selection, or the last paragraph before the
+    /// cursor, with it.
+    func startRewrite() {
+        guard !isBlockedByAppVoiceNote else { return }
+        guard canRewrite else {
+            statusText = "Set up a Custom LLM in Muesli"
+            return
+        }
+        guard readiness.recordAction != .openAppToPrepare else {
+            statusText = readinessPresentation.caption ?? "Open Muesli to get ready"
+            return
+        }
+        let text = textContextProvider?() ?? KeyboardTextContext()
+        switch RewriteCapture.context(from: text) {
+        case .failure(.nothingToFix):
+            statusText = "Nothing to fix"
+        case .failure(.selectionTooLong):
+            statusText = "Selection too long"
+        case .success(let context):
+            preparedRequest = DictationRequest(rewrite: context)
+            startDictation()
+        }
     }
 
     func startDictation() {
@@ -313,13 +585,16 @@ final class KeyboardController {
             statusText = "Finish the current dictation"
             return
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
             return
         }
         preparedRequest = nil
         recoveryRequestID = nil
         launchURL = makeLaunchURL(for: request)
+        lastRewrite = nil
+        liveTyper.reset()
         activeRequestID = request.id
+        activeRewrite = request.rewrite
         liveTranscript = ""
         insertedRequestIDs.remove(request.id)
         cancelledRequestIDs.remove(request.id)
@@ -342,7 +617,7 @@ final class KeyboardController {
                 )
             }
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
             activeRequestID = nil
             dictationPhase = .idle
             return
@@ -354,14 +629,15 @@ final class KeyboardController {
     private func stopActiveDictation() {
         guard let activeRequestID else {
             dictationPhase = .idle
-            statusText = hasLatestDictation ? "Latest ready" : "Ready"
+            statusText = idleStatusText
             prepareLaunchRequestIfNeeded()
             return
         }
+        guard !isStopPending, !isCancelPending else { return }
 
         MuesliHaptics.dictationStop()
         KeyboardDiagnosticsLog.record("intent.stop", [
-            "request": String(activeRequestID.uuidString.prefix(8).lowercased()),
+            "request": activeRequestID.shortLogID,
             "localPhase": dictationPhase.rawValue
         ])
         do {
@@ -371,6 +647,7 @@ final class KeyboardController {
                 message: "Stopping"
             ))
             try store.saveCommand(.init(requestID: activeRequestID, action: .stop))
+            pendingStopID = activeRequestID
             dictationPhase = .recording
             statusText = "Stopping"
             awaitCommandAcknowledgement(
@@ -379,24 +656,49 @@ final class KeyboardController {
                 requestedPhase: .stopRequested
             )
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
         }
     }
 
+    /// A key typed on the Type page. It retires an Undo edit like any typing, but leaves the status text alone.
+    func insertTypedText(_ text: String) {
+        lastRewrite = nil
+        insertText(text)
+    }
+
+    func deleteTypedBackward() {
+        lastRewrite = nil
+        if liveTyper.deleteLastDictatedWord() {
+            lastInsertedCharacterCount = 0
+            return
+        }
+        deleteFromHost(1)
+        lastInsertedCharacterCount = 0
+    }
+
     func insertSpace() {
+        lastRewrite = nil
         insertText(" ")
     }
 
     func insertTextKey(_ text: String) {
+        lastRewrite = nil
         insertText(text)
     }
 
     func insertReturn() {
+        lastRewrite = nil
         insertText("\n")
     }
 
     func switchInputMode() {
         inputModeSwitcher?()
+    }
+
+    /// Every touch on our globe, which only exists when the system draws none. The system tracks the touch: it
+    /// switches on a tap and lists the keyboards on a long press.
+    func globeTouchTracked(from view: UIView, with event: UIEvent?) {
+        inputModeListPresenter?(view, event)
     }
 
     func dismissKeyboard() {
@@ -405,16 +707,25 @@ final class KeyboardController {
 
     func clearInsertedText() {
         let deleteCount = max(lastInsertedCharacterCount, 1)
-        textDeleter?(deleteCount)
+        deleteFromHost(deleteCount)
         lastInsertedCharacterCount = 0
         statusText = deleteCount > 1 ? "Cleared" : "Deleted"
     }
 
+    /// The Dictate page's delete key.
     func deleteBackward() {
-        textDeleter?(1)
-        lastInsertedCharacterCount = 0
+        deleteTypedBackward()
         statusText = "Deleted"
     }
+
+    /// iOS's own dictation started under this keyboard. Two dictations cannot share the mic, so Muesli's ends.
+    func systemDictationDidStart() {
+        guard [.requested, .recording].contains(dictationPhase) else { return }
+        cancelActiveDictation()
+    }
+
+    /// Whether iOS's own dictation is on, as read by the view controller when the keyboard appears.
+    var systemDictationEnabled: Bool?
 
     func cancelActiveDictation() {
         refreshLatestDictation()
@@ -426,7 +737,7 @@ final class KeyboardController {
         guard let activeRequestID else {
             dictationPhase = .idle
             liveTranscript = ""
-            statusText = hasLatestDictation ? "Latest ready" : "Ready"
+            statusText = idleStatusText
             prepareLaunchRequestIfNeeded()
             return
         }
@@ -439,7 +750,15 @@ final class KeyboardController {
                 message: "Cancelling"
             ))
             try store.saveCommand(.init(requestID: activeRequestID, action: .cancel))
+            // Nobody confirms this request, so nobody will acknowledge the cancel. End it here, once, so the
+            // persisted state can never bring the recording back when the keyboard is next shown.
+            if !readinessModel.isOwnerConfirmed {
+                cancelWithoutAnOwner(activeRequestID)
+                return
+            }
             pendingCancellationIDs.insert(activeRequestID)
+            // The words come out now; a late partial from the app is ignored.
+            liveTyper.cancel(requestID: activeRequestID)
             latestHandoffState = .init(requestID: activeRequestID, phase: .cancelRequested, message: "Cancelling")
             dictationPhase = .recording
             statusText = "Cancelling"
@@ -449,13 +768,25 @@ final class KeyboardController {
                 requestedPhase: .cancelRequested
             )
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
         }
     }
 
-    private func hasPendingCancelCommand() -> Bool {
-        guard let command = try? store.pendingCommand(), command.action == .cancel else { return false }
-        return cancelledRequestIDs.contains(command.requestID)
+    /// The user cancelled a request no live app confirms. The cancel command stays for an app that only looks
+    /// quiet, and the request ends as cancelled by this keyboard, atomically, whatever the app does later.
+    private func cancelWithoutAnOwner(_ requestID: UUID) {
+        let owner = (try? store.keyboardHandoffState())?.ownerBootID
+        let won = (try? store.abandonRequest(requestID, expectedOwner: owner, reason: .ownerLost, endingAs: .cancelled)) ?? false
+        if won { logAbandoned(requestID, reason: .ownerLost, phase: .cancelRequested, owner: owner) }
+        liveTyper.cancel(requestID: requestID)
+        cancelledRequestIDs.insert(requestID)
+        pendingCancellationIDs.remove(requestID)
+        commandAcknowledgementTask?.cancel()
+        commandAcknowledgementTask = nil
+        pendingStopID = nil
+        latestHandoffState = .init(requestID: requestID, phase: .cancelled, message: "Cancelled", ownerBootID: owner, endReason: AbandonReason.ownerLost.rawValue)
+        releaseLocalRequest(requestID)
+        readinessModel.setRequest(.notInProgress)
     }
 
     func prepareInitialPresentationState() {
@@ -469,12 +800,16 @@ final class KeyboardController {
         refreshSetupVerificationChallenge()
         KeyboardDiagnosticsLog.record("keyboard.appeared")
         markKeyboardVisible(hasOpenAccess: hasOpenAccess)
+        // Ask a running app for a beat right now, and give it a moment to answer before calling it absent.
+        readinessModel.beginChecking()
+        eventBus.post(.readinessProbe)
         visibilityHeartbeatTask?.cancel()
         visibilityHeartbeatTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
                 self.publishVisibilityHeartbeat()
+                self.reevaluateReadiness()
             }
         }
         eventObservationTask?.cancel()
@@ -493,12 +828,31 @@ final class KeyboardController {
                     self.refreshLiveTranscript()
                 case .handoffStatusChanged, .resultChanged, .ownershipChanged:
                     self.refreshLatestDictation()
-                case .commandChanged, .modelSelectionRequested:
+                case .typingSettingsChanged:
+                    self.loadTypingSettings()
+                case .readinessChanged:
+                    self.reevaluateReadiness()
+                case .commandChanged, .modelSelectionRequested, .readinessProbe:
                     break
                 }
             }
         }
     }
+
+    /// Re-reads the app's record and re-judges the request in play. Time passing is an input (a heartbeat ages out,
+    /// a stage passes its bound), so this runs on the keyboard's one-second tick as well as on events. The full
+    /// refresh only runs when something that could change a request's fate has.
+    func reevaluateReadiness() {
+        let liveBefore = readinessModel.liveness.liveBootID
+        readinessModel.reload()
+        let hasRequestInPlay = showsActiveWaveform
+            || latestHandoffState.map { $0.phase.kind != .idle && !Self.settledPhases.contains($0.phase) } == true
+        if liveBefore != readinessModel.liveness.liveBootID || hasRequestInPlay {
+            refreshLatestDictation()
+        }
+    }
+
+    private static let settledPhases: Set<KeyboardHandoffPhase> = [.idle, .inserted, .copyRequired, .cancelled, .failed]
 
     func publishVisibilityHeartbeat() {
         let access = currentFullAccess?() ?? hasOpenAccessForSetup
@@ -506,7 +860,7 @@ final class KeyboardController {
         refreshSetupVerificationChallenge()
         // Heartbeats must not replace recording or setup messages on failure.
         try? store.saveKeyboardExtensionStatus(.init(
-            lastSeenAt: .now, hasOpenAccess: access, isVisible: true
+            lastSeenAt: .now, hasOpenAccess: access, isVisible: true, systemDictationEnabled: systemDictationEnabled
         ))
     }
 
@@ -517,10 +871,11 @@ final class KeyboardController {
             try store.saveKeyboardExtensionStatus(.init(
                 lastSeenAt: .now,
                 hasOpenAccess: hasOpenAccess,
-                isVisible: true
+                isVisible: true,
+                systemDictationEnabled: systemDictationEnabled
             ))
         } catch {
-            statusText = "Enable Full Access"
+            statusText = sharedStoreFailureMessage()
         }
     }
 
@@ -533,10 +888,13 @@ final class KeyboardController {
         // app's published status if a recording is still running.
         inputLevel = 0
         liveTranscript = ""
+        // While the proxy is still there: take the marked words out, so none dangles and a recreated keyboard that
+        // replays the delivery cannot insert them a second time.
+        liveTyper.yield(.hidden)
 
         KeyboardDiagnosticsLog.record("keyboard.disappeared", [
             "localPhase": dictationPhase.rawValue,
-            "active": activeRequestID?.uuidString.prefix(8).lowercased() ?? "none"
+            "active": activeShortID
         ])
         eventObservationTask?.cancel()
         eventObservationTask = nil
@@ -548,7 +906,8 @@ final class KeyboardController {
             try? store.saveKeyboardExtensionStatus(.init(
                 lastSeenAt: .now,
                 hasOpenAccess: status.hasOpenAccess,
-                isVisible: false
+                isVisible: false,
+                systemDictationEnabled: status.systemDictationEnabled
             ))
         }
     }
@@ -563,6 +922,7 @@ final class KeyboardController {
         // Inserting the nonce response through UITextDocumentProxy proves that
         // this keyboard is both installed and active. It deliberately bypasses
         // insertText(_:), whose character count belongs to transcript replacement.
+        liveTyper.yield(.yielded)
         textInserter?(challenge.responseToken)
         if hasOpenAccessForSetup {
             setupVerificationStore.saveKeyboardReceipt(
@@ -580,6 +940,7 @@ final class KeyboardController {
     }
 
     private func refreshLatestDictation() {
+        readinessModel.reload()
         do {
             refreshModelCatalog()
             let runtimeStatus = try store.keyboardRuntimeStatus()
@@ -637,12 +998,14 @@ final class KeyboardController {
                 }
             } else if activeRequestID == nil,
                       !isBlockedByAppVoiceNote,
-                      statusText != "Inserted" {
+                      statusText != "Inserted",
+                      statusText != Self.staleRewriteMessage,
+                      statusText != Self.keptWordsMessage {
                 statusText = "Latest ready"
             }
         } catch {
             apply(runtimeStatus: latestRuntimeStatus)
-            statusText = "Waiting for Full Access"
+            statusText = sharedStoreFailureMessage(withoutFullAccess: "Waiting for Full Access")
         }
     }
 
@@ -666,7 +1029,7 @@ final class KeyboardController {
             latestRuntimeStatus = runtimeStatus
             apply(runtimeStatus: runtimeStatus)
         } catch {
-            statusText = "Waiting for Full Access"
+            statusText = sharedStoreFailureMessage(withoutFullAccess: "Waiting for Full Access")
         }
     }
 
@@ -674,12 +1037,29 @@ final class KeyboardController {
         do {
             apply(liveTranscript: try store.keyboardLiveTranscript())
         } catch {
-            statusText = "Waiting for Full Access"
+            statusText = sharedStoreFailureMessage(withoutFullAccess: "Waiting for Full Access")
         }
     }
 
     private func apply(handoffState: KeyboardHandoffState) {
-        guard let requestID = handoffState.requestID else { return }
+        guard let requestID = handoffState.requestID else {
+            readinessModel.setRequest(.notInProgress)
+            return
+        }
+        settleLiveTyping(for: handoffState.phase, requestID: requestID)
+
+        // Nothing below runs for a request whose owner is gone. A persisted phase is a claim, and only a live owner
+        // can make it true: otherwise the keyboard would show listening or writing for a request nobody holds.
+        readinessModel.recordingSignalAge = recordingSignalAge(for: handoffState)
+        let verdict = readinessModel.judge(handoffState)
+        if case let .abandoned(reason) = verdict {
+            settleAbandoned(handoffState, reason: reason)
+            return
+        }
+        if case .deliverable(isFresh: false) = verdict {
+            releaseLocalRequest(requestID)
+            return
+        }
 
         if let activeRequestID, activeRequestID != requestID {
             // A resumed extension must follow the durable owner, even if the
@@ -692,20 +1072,7 @@ final class KeyboardController {
             dictationPhase = .idle
         }
 
-        // The handoff record is written by both processes with no ordering
-        // guarantee, so record what arrived and what we were already showing.
-        // A phase that moves backwards is visible here and nowhere else.
-        if lastRecordedHandoff?.phase != handoffState.phase
-            || lastRecordedHandoff?.requestID != requestID {
-            lastRecordedHandoff = (requestID, handoffState.phase)
-            KeyboardDiagnosticsLog.record("handoff.observed", [
-                "phase": handoffState.phase.rawValue,
-                "request": requestID.uuidString.prefix(8).lowercased(),
-                "localPhase": dictationPhase.rawValue,
-                "active": activeRequestID?.uuidString.prefix(8).lowercased() ?? "none",
-                "inserted": insertedRequestIDs.contains(requestID) ? "yes" : "no"
-            ])
-        }
+        recordObservedHandoff(handoffState, requestID: requestID)
 
         if insertedRequestIDs.contains(requestID) {
             reconcileInsertedRequest(requestID)
@@ -743,7 +1110,7 @@ final class KeyboardController {
                 liveTranscript = ""
                 dictationPhase = .idle
                 inputLevel = 0
-                statusText = hasLatestDictation ? "Latest ready" : "Ready"
+                statusText = idleStatusText
             }
             return
         }
@@ -773,7 +1140,7 @@ final class KeyboardController {
             activeRequestID = nil
             liveTranscript = ""
             inputLevel = 0
-            statusText = hasLatestDictation ? "Latest ready" : "Ready"
+            statusText = idleStatusText
         case .startRequested:
             dictationPhase = .requested
             statusText = handoffState.message ?? "Starting"
@@ -826,12 +1193,16 @@ final class KeyboardController {
             )
             statusText = handoffState.message ?? "Open Muesli to finish"
         case .failed:
-            dictationPhase = .failed
+            // A request ended because its owner was gone is not a failure the user needs to read.
+            let endedByAbandon = handoffState.endReason != nil
+            dictationPhase = endedByAbandon ? .idle : .failed
             activeRequestID = nil
             recoveryRequestID = nil
             liveTranscript = ""
             inputLevel = 0
-            statusText = handoffState.message ?? "Voice note failed"
+            statusText = endedByAbandon
+                ? idleStatusText
+                : (handoffState.message ?? "Voice note failed")
         case .cancelled:
             cancelledRequestIDs.insert(requestID)
             dictationPhase = .idle
@@ -839,28 +1210,43 @@ final class KeyboardController {
             recoveryRequestID = nil
             liveTranscript = ""
             inputLevel = 0
-            statusText = hasLatestDictation ? "Latest ready" : "Ready"
+            statusText = idleStatusText
         }
+    }
+
+    /// The handoff record is written by both processes with no ordering guarantee, so record what arrived and what
+    /// we were already showing. A phase that moves backwards is visible here and nowhere else. iOS rebuilds the
+    /// keyboard constantly, so the store remembers the last row logged and a new instance does not log the one it
+    /// finds again.
+    private func recordObservedHandoff(_ handoffState: KeyboardHandoffState, requestID: UUID) {
+        let mark = HandoffMark(requestID: requestID, phase: handoffState.phase)
+        guard lastRecordedHandoff != mark else { return }
+        lastRecordedHandoff = mark
+        let shortID = requestID.shortLogID
+        guard (try? store.noteLogged(topic: "handoff.observed", value: "\(shortID).\(handoffState.phase.rawValue)")) ?? true else {
+            return
+        }
+        var observed = [
+            "phase": handoffState.phase.rawValue,
+            "request": shortID,
+            "localPhase": dictationPhase.rawValue,
+            "active": activeShortID,
+            "inserted": insertedRequestIDs.contains(requestID) ? "yes" : "no"
+        ]
+        if handoffState.phase == .failed, let message = handoffState.message {
+            observed["reason"] = message
+        }
+        KeyboardDiagnosticsLog.record("handoff.observed", observed)
     }
 
     private func apply(runtimeStatus: KeyboardRuntimeStatus?) {
         let now = Date()
-        // The waveform draws live microphone input. It needs two facts and no
-        // bookkeeping: the app is recording, and a level arrived recently.
-        //
-        // This used to also require the level to name the request this keyboard
-        // had adopted. That match was added when the waveform was first switched
-        // on, not in response to any bug, and it caused one: iOS destroys and
-        // rebuilds the keyboard constantly, and a rebuilt one has adopted
-        // nothing, so levels milliseconds old were thrown away and every bar
-        // collapsed to zero while the pill still said "Listening".
-        //
-        // It is not what stops the keyboard rendering an in-app voice note's
-        // audio either. A recording the keyboard does not own blocks it
-        // outright and hides the waveform card -- see applyAppVoiceNoteOwnership.
-        //
-        // The freshness rule stays: when levels stop arriving the bars settle
-        // rather than freezing on the last sample.
+        // The waveform draws live microphone input and needs two facts: the app is recording, and a level
+        // arrived in the last two seconds. The level does not have to name the request this keyboard adopted:
+        // iOS rebuilds the keyboard constantly and a rebuilt one has adopted nothing, so every bar would
+        // collapse to zero while the pill still said "Listening". A recording the keyboard does not own is
+        // blocked in applyAppVoiceNoteOwnership, which hides the waveform card. When levels stop arriving the
+        // bars settle to zero instead of freezing on the last sample.
         let hasFreshRecordingLevel = runtimeStatus.map {
             $0.phase == .recording && now.timeIntervalSince($0.updatedAt) < 2
         } ?? false
@@ -881,7 +1267,7 @@ final class KeyboardController {
             $0.canAcceptStartCommand && now.timeIntervalSince($0.updatedAt) < handoffRecoveryPolicy.runtimeFreshnessInterval
         } ?? false
 
-        guard activeRequestID == nil, canUseRuntimeStart else { return }
+        guard activeRequestID == nil, canUseRuntimeStart, readinessModel.isAppLive else { return }
         guard let runtimeRequestID = runtimeStatus?.activeRequestID,
               !insertedRequestIDs.contains(runtimeRequestID),
               !cancelledRequestIDs.contains(runtimeRequestID),
@@ -921,7 +1307,8 @@ final class KeyboardController {
 
         let resumablePhases: [DictationPhase] = [.requested, .recording, .transcribing, .finished]
         let isRecentStatus = Date().timeIntervalSince(status.updatedAt) < 120
-        if activeRequestID == nil, isRecentStatus, resumablePhases.contains(status.phase) {
+        // A status is only worth adopting while the app that wrote it is alive.
+        if activeRequestID == nil, isRecentStatus, readinessModel.isAppLive, resumablePhases.contains(status.phase) {
             activeRequestID = requestID
         }
 
@@ -958,13 +1345,12 @@ final class KeyboardController {
         case .finished:
             recoveryRequestID = nil
             dictationPhase = .finished
-            break
         case .idle:
             recoveryRequestID = nil
             dictationPhase = .idle
             activeRequestID = nil
             liveTranscript = ""
-            statusText = hasLatestDictation ? "Latest ready" : "Ready"
+            statusText = idleStatusText
         }
     }
 
@@ -1004,6 +1390,96 @@ final class KeyboardController {
         }
 
         liveTranscript = transcript.text
+        liveTranscriptIsFinal = transcript.isFinal
+        typeLive(transcript)
+    }
+
+    /// Hands a streaming partial to live typing. The final text is never a partial: it arrives as a result.
+    private func typeLive(_ transcript: KeyboardLiveTranscript) {
+        guard !transcript.isFinal,
+              !isCancelPending,
+              !cancelledRequestIDs.contains(transcript.requestID),
+              !insertedRequestIDs.contains(transcript.requestID),
+              showsActiveWaveform
+        else { return }
+        liveTyper.receive(
+            partial: transcript.text,
+            requestID: transcript.requestID,
+            updatedAt: transcript.updatedAt,
+            isRewrite: activeRewrite != nil
+        )
+    }
+
+    /// How the app's verdict on a dictation changes the words typed live. A cancel removes them, a recovery takes
+    /// them out so the later result is inserted as usual, and a failure or a clipboard copy leaves them as text.
+    private func settleLiveTyping(for phase: KeyboardHandoffPhase, requestID: UUID) {
+        guard liveTyper.sessionRequestID == requestID else { return }
+        switch phase {
+        case .cancelled:
+            liveTyper.cancel(requestID: requestID)
+        case .recoveryRequested:
+            liveTyper.yield(.yielded)
+        case .failed, .copyRequired, .inserted:
+            liveTyper.endWithoutResult(requestID: requestID)
+        default:
+            break
+        }
+    }
+
+    /// The host reported that the field changed (`textDidChange`, `selectionDidChange`).
+    func liveTypingHostDidChange() {
+        liveTyper.hostDidChange()
+    }
+
+    /// How long since the app last reported audio for a recording, or since the recording began if it has not yet.
+    /// While recording the app publishes a level at least every 0.75 s, so a long silence is not a quiet room.
+    private func recordingSignalAge(for state: KeyboardHandoffState) -> TimeInterval? {
+        guard [.recordingStarted, .stopRequested, .cancelRequested].contains(state.phase) else { return nil }
+        let current = readinessModel.now()
+        var age = max(0, current.timeIntervalSince(state.updatedAt))
+        if let status = latestRuntimeStatus, status.phase == .recording, status.activeRequestID == state.requestID {
+            age = min(age, max(0, current.timeIntervalSince(status.updatedAt)))
+        }
+        return age
+    }
+
+    /// The owner of this request is gone. Show idle, end the request once in the store (whichever process gets
+    /// there first records it; the others only read), and leave any audio to the app's recovery.
+    private func settleAbandoned(_ state: KeyboardHandoffState, reason: AbandonReason) {
+        guard let requestID = state.requestID else { return }
+        let won = (try? store.abandonRequest(requestID, expectedOwner: state.ownerBootID, reason: reason)) ?? false
+        if won { logAbandoned(requestID, reason: reason, phase: state.phase, owner: state.ownerBootID) }
+        liveTyper.endWithoutResult(requestID: requestID)
+        commandAcknowledgementTask?.cancel()
+        commandAcknowledgementTask = nil
+        pendingStopID = nil
+        pendingCancellationIDs.remove(requestID)
+        latestHandoffState = state.advanced(to: .failed, message: reason.message, endReason: reason.rawValue)
+        releaseLocalRequest(requestID)
+        readinessModel.setRequest(.notInProgress)
+    }
+
+    private func logAbandoned(_ requestID: UUID, reason: AbandonReason, phase: KeyboardHandoffPhase, owner: UUID?) {
+        var detail = [
+            "request": requestID.shortLogID,
+            "reason": reason.rawValue,
+            "phase": phase.rawValue,
+        ]
+        if let owner { detail["boot"] = owner.uuidString }
+        if let age = readinessModel.liveness.heartbeatAge { detail["heartbeat_age_ms"] = String(Int(age * 1_000)) }
+        KeyboardDiagnosticsLog.record("request.abandoned", detail)
+    }
+
+    /// Drops this keyboard's own claim to a request that is over, if it holds it.
+    private func releaseLocalRequest(_ requestID: UUID) {
+        guard activeRequestID == nil || activeRequestID == requestID else { return }
+        activeRequestID = nil
+        recoveryRequestID = nil
+        liveTranscript = ""
+        inputLevel = 0
+        dictationPhase = .idle
+        statusText = idleStatusText
+        prepareLaunchRequestIfNeeded()
     }
 
     private func markForRecoveryIfStale(_ status: DictationStatus, requestID: UUID) -> Bool {
@@ -1093,23 +1569,23 @@ final class KeyboardController {
         guard textInserter != nil, !pendingCancellationIDs.contains(result.requestID) else { return }
         // Only an explicit resultReady handoff queues automatic insertion.
         // Capture source does not determine whether the keyboard may deliver it.
-        let shortID = result.requestID.uuidString.prefix(8).lowercased()
+        let shortID = result.requestID.shortLogID
 
         guard !insertedRequestIDs.contains(result.requestID) else {
             try? store.acknowledgeKeyboardDelivery(for: result.requestID)
             reconcileInsertedRequest(result.requestID)
             KeyboardDiagnosticsLog.record("insert.skipped", [
                 "reason": "alreadyInserted",
-                "request": String(shortID),
+                "request": shortID,
                 "localPhase": dictationPhase.rawValue,
-                "active": activeRequestID?.uuidString.prefix(8).lowercased() ?? "none"
+                "active": activeShortID
             ])
             return
         }
         guard !cancelledRequestIDs.contains(result.requestID) else {
             KeyboardDiagnosticsLog.record("insert.skipped", [
                 "reason": "cancelled",
-                "request": String(shortID),
+                "request": shortID,
                 "localPhase": dictationPhase.rawValue
             ])
             return
@@ -1117,23 +1593,30 @@ final class KeyboardController {
 
         // Character count only -- never the text itself.
         KeyboardDiagnosticsLog.record("insert.performed", [
-            "request": String(shortID),
+            "request": shortID,
             "characters": String(result.text.count)
         ])
-        insertText(result.text)
+        deliveryNote = nil
+        let replacedStaleField = !deliver(result)
+        let note = deliveryNote
+        deliveryNote = nil
         insertedRequestIDs.insert(result.requestID)
         latestResultID = result.id
         hasLatestDictation = true
         try? store.acknowledgeKeyboardDelivery(for: result.requestID)
         // Acknowledging A must not clear B's command, transcript, or UI.
-        guard activeRequestID == result.requestID else { return }
+        guard activeRequestID == result.requestID else {
+            if replacedStaleField { statusText = Self.staleRewriteMessage }
+            else if let note { statusText = note }
+            return
+        }
         activeRequestID = nil
         liveTranscript = ""
         preparedRequest = nil
         recoveryRequestID = nil
         launchURL = nil
         dictationPhase = .idle
-        statusText = "Latest ready"
+        statusText = replacedStaleField ? Self.staleRewriteMessage : (note ?? "Latest ready")
         try? store.clearPendingRequest(matching: result.requestID)
         try? store.clearPendingCommand(matching: result.requestID)
         prepareLaunchRequestIfNeeded()
@@ -1155,7 +1638,7 @@ final class KeyboardController {
             // the only way to detect a missed intent is to re-post and wait.
             KeyboardDiagnosticsLog.record("ack.retry", [
                 "action": action.rawValue,
-                "request": String(requestID.uuidString.prefix(8).lowercased()),
+                "request": requestID.shortLogID,
                 "waited": "750ms"
             ])
             eventBus.post(.commandChanged)
@@ -1169,23 +1652,16 @@ final class KeyboardController {
             // this intent. Usually it is not running.
             KeyboardDiagnosticsLog.record("ack.timedOut", [
                 "action": action.rawValue,
-                "request": String(requestID.uuidString.prefix(8).lowercased()),
+                "request": requestID.shortLogID,
                 "waited": "2000ms",
                 "escalation": "recoveryRequested"
             ])
 
-            let urlAction: String
             let message: String
             switch action {
-            case .start:
-                urlAction = MuesliAppConstants.startAction
-                message = "Open Muesli to start"
-            case .stop:
-                urlAction = MuesliAppConstants.stopAction
-                message = "Open Muesli to finish"
-            case .cancel:
-                urlAction = MuesliAppConstants.cancelAction
-                message = "Open Muesli to cancel"
+            case .start: message = "Open Muesli to start"
+            case .stop: message = "Open Muesli to finish"
+            case .cancel: message = "Open Muesli to cancel"
             }
             let recovery = KeyboardHandoffState(
                 requestID: requestID,
@@ -1197,10 +1673,11 @@ final class KeyboardController {
             try? self.store.saveKeyboardHandoffState(recovery)
             self.latestHandoffState = recovery
             self.canUseRuntimeStart = false
+            if self.pendingStopID == requestID { self.pendingStopID = nil }
             self.recoveryRequestID = requestID
             self.activeRequestID = nil
             self.dictationPhase = .failed
-            self.launchURL = self.makeLaunchURL(for: requestID, action: urlAction)
+            self.launchURL = self.makeLaunchURL(for: requestID, action: self.urlAction(for: action))
             self.statusText = message
         }
     }
@@ -1229,30 +1706,128 @@ final class KeyboardController {
     }
 
     private func makeLaunchURL(for requestID: UUID, action: String) -> URL? {
-        var components = URLComponents()
-        components.scheme = MuesliAppConstants.urlScheme
-        components.host = MuesliAppConstants.dictateHost
-        components.queryItems = [
-            URLQueryItem(name: MuesliAppConstants.requestQueryItem, value: requestID.uuidString),
-            URLQueryItem(name: MuesliAppConstants.actionQueryItem, value: action)
-        ]
+        Self.appURL(
+            host: MuesliAppConstants.dictateHost,
+            queryItems: [
+                URLQueryItem(name: MuesliAppConstants.requestQueryItem, value: requestID.uuidString),
+                URLQueryItem(name: MuesliAppConstants.actionQueryItem, value: action)
+            ]
+        )
+    }
 
-        return components.url
+    /// Puts back the text the last rewrite replaced, if the field still ends with the rewrite.
+    func undoLastRewrite() {
+        guard let undo = lastRewrite else { return }
+        lastRewrite = nil
+        let current = textContextProvider?() ?? KeyboardTextContext()
+        let rewritten = RewriteContext(target: .textBeforeCursor, original: undo.rewritten)
+        guard case .replaceBeforeCursor(let deleteCount, let text) =
+                RewritePlanner.plan(context: rewritten, current: current, rewritten: undo.original) else {
+            statusText = "Text changed. Can't undo"
+            return
+        }
+        deleteFromHost(deleteCount)
+        insertDictatedText(text)
+        statusText = "Undone"
+    }
+
+    static let staleRewriteMessage = "Text changed. Nothing replaced"
+
+    /// Types the result into the field. A rewrite replaces the text it was made from, and only if the
+    /// field still holds that text. Returns false when a rewrite was refused.
+    private func deliver(_ result: DictationResult) -> Bool {
+        guard let rewrite = result.rewrite else {
+            lastRewrite = nil
+            deliverDictation(result)
+            return true
+        }
+        let current = textContextProvider?() ?? KeyboardTextContext()
+        switch RewritePlanner.plan(context: rewrite, current: current, rewritten: result.text) {
+        case .replaceSelection(let text):
+            insertDictatedText(text)
+            lastRewrite = RewriteUndo(original: rewrite.original, rewritten: text)
+            return true
+        case .replaceBeforeCursor(let deleteCount, let text):
+            deleteFromHost(deleteCount)
+            insertDictatedText(text)
+            lastRewrite = RewriteUndo(original: rewrite.original, rewritten: text)
+            return true
+        case .stale:
+            KeyboardDiagnosticsLog.record("rewrite.skipped", ["reason": "fieldChanged"])
+            return false
+        }
+    }
+
+    static let keptWordsMessage = "Kept what was typed. Full text is in Muesli"
+
+    /// A dictation's text: it replaces the words typed live in place, or goes in at the cursor as it always did.
+    private func deliverDictation(_ result: DictationResult) {
+        switch liveTyper.final(result.text, requestID: result.requestID) {
+        case .replacedInPlace:
+            lastInsertedCharacterCount = result.text.count
+            typing.engine.noteExternalInsertion()
+        case .insertPlain(let text):
+            insertDictatedText(text)
+        case .withheld(let reason):
+            deliveryNote = Self.keptWordsMessage
+            KeyboardDiagnosticsLog.record("live_typing.final_withheld", ["reason": reason.rawValue])
+        }
+    }
+
+    /// Text Muesli writes itself (a transcript, a rewrite, an Undo edit): never autocorrected, and a pending
+    /// autocorrect undo is retired.
+    func insertDictatedText(_ text: String) {
+        insertText(text)
+        typing.engine.noteExternalInsertion()
+    }
+
+    /// Reads the typing settings the app published. Unreadable (Full Access off), never published or corrupted
+    /// means the defaults: autocorrect and live typing on, the full layout.
+    ///
+    /// Autocorrect and live typing follow at once. The layout is applied only when the keyboard appears
+    /// (`appliesLayout`), before its first frame, so a change in Settings never re-lays out a keyboard under
+    /// the user's thumbs; it shows the next time the keyboard opens.
+    func loadTypingSettings(appliesLayout: Bool = false) {
+        let settings = (try? store.keyboardTypingSettings()) ?? .default
+        typing.autocorrectEnabled = settings.autocorrect
+        liveTyper.isEnabled = settings.liveTyping
+        showsDictatePanelWhileRecording = settings.showsDictatePanelWhileRecording
+        if appliesLayout { layout = settings.layout }
     }
 
     private func insertText(_ text: String) {
+        liveTyper.yield(.yielded)
         textInserter?(text)
         lastInsertedCharacterCount = text.count
+    }
+
+    /// Every deletion the keyboard makes goes through here, so words typed live never sit under an edit.
+    private func deleteFromHost(_ count: Int) {
+        liveTyper.yield(.yielded)
+        textDeleter?(count)
     }
 }
 
 enum KeyboardPrimaryButtonRole {
     case blocked
     case openMuesliRecovery
+    /// Dictation is not ready (the model is loading or missing, or the app was updated): the key opens Muesli to
+    /// get ready instead of starting a request that would hang.
+    case prepareMuesli
     case waitingForMuesli
     case openMuesliRequested
     case stop
     case transcribing
-    case inserted
     case record
+}
+
+private extension UUID {
+    /// The first eight characters, lowercased: enough to tell requests apart in the diagnostics log.
+    var shortLogID: String { String(uuidString.prefix(8).lowercased()) }
+}
+
+/// What a voice rewrite replaced: enough to put the original back.
+struct RewriteUndo: Equatable {
+    let original: String
+    let rewritten: String
 }

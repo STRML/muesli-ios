@@ -36,7 +36,7 @@ This repository is suitable for source review, local development, CI, and TestFl
 
 ## Features
 
-- **On-device transcription** - FluidAudio Parakeet models run locally through CoreML/ANE; audio does not need to leave the iPhone for transcription.
+- **On-device transcription** - FluidAudio Parakeet and WhisperKit Whisper models run locally through CoreML/ANE; audio does not need to leave the iPhone for transcription.
 - **Keyboard handoff** - The keyboard extension creates a dictation request in the shared App Group, opens the main app to record/transcribe, then polls for the result and inserts it into the active text field.
 - **Keyboard Session Mode** - Keep the containing app ready for lower-friction keyboard dictation while the extension remains the text input surface.
 - **Dictation history** - Saved local dictations can be copied, reused, and deleted from the main app.
@@ -44,7 +44,7 @@ This repository is suitable for source review, local development, CI, and TestFl
 - **Audio import** - Import WAV, MP3, M4A, MP4 audio, AIFF, or CAF from Files or apps that offer document opening. Apps that only provide share-extension payloads may require Save to Files first. Review the audio in Muesli, choose Voice Note or Meeting, select a ready model, and transcribe. Voice Note is the default; the choice is independent of duration, so long monologues can stay in Voice Notes. Imports retain an owned local audio copy for retry; only text follows iCloud sync settings.
 - **Apple Speech** - On supported iOS 26+ devices, select Apple Speech for on-device transcription in the iPhone’s current language. iOS downloads and manages its language assets; preparation completes before recording is enabled. Unsupported devices continue to use Parakeet or Whisper.
 - **Meeting templates** - Choose note formats for general meetings and structured follow-up workflows.
-- **Optional meeting summaries** - Generate structured notes with ChatGPT sign-in or OpenAI, Anthropic, and OpenRouter API keys after local transcription.
+- **Optional meeting summaries** - Generate structured notes with ChatGPT sign-in, OpenAI, Anthropic and OpenRouter API keys, or your own OpenAI-compatible server (Custom LLM) after local transcription.
 - **Live Activities** - Track active meeting recording state from iOS surfaces when enabled.
 - **Personal dictionary** - Apply custom words, phrase replacements, and filler-word filtering after transcription.
 - **Local storage first** - App data is stored locally through the shared store and App Group boundary used by the app and keyboard.
@@ -106,7 +106,7 @@ Muesli for iOS asks only for permissions needed by the selected workflow.
 |---|---|
 | **Microphone** | Record speech for dictation and meetings |
 | **Keyboard** | Use the Muesli custom keyboard from text fields |
-| **Full Access** | Let the keyboard extension communicate with the containing app through the shared App Group |
+| **Full Access** | Required for keyboard dictation. Lets the keyboard extension exchange dictation requests and results with the containing app through the shared App Group. The keyboard makes no network requests itself; Quill (voice rewrite) hands the text being fixed to the app, which sends it to your Custom LLM endpoint |
 | **Live Activities** *(optional)* | Show active meeting recording state |
 
 The keyboard extension does not record audio directly. Recording is owned by the containing app so microphone permission, model runtime, and transcription state stay in one place.
@@ -152,9 +152,9 @@ Meeting sessions use the same local-first store, with optional retained audio, t
 |---|---|
 | App | Swift, SwiftUI, Observation |
 | Keyboard | UIKit keyboard extension with SwiftUI-hosted UI |
-| Local ASR | [FluidAudio](https://github.com/FluidInference/FluidAudio) Parakeet on CoreML/ANE |
+| Local ASR | [FluidAudio](https://github.com/FluidInference/FluidAudio) Parakeet and [WhisperKit](https://github.com/argmaxinc/WhisperKit) Whisper on CoreML/ANE |
 | Storage | SQLite-backed shared store in the app/App Group boundary |
-| Summaries | ChatGPT device sign-in, OpenAI / Anthropic / OpenRouter API keys |
+| Summaries | ChatGPT device sign-in, OpenAI / Anthropic / OpenRouter API keys, or a Custom LLM (any OpenAI-compatible server) |
 | Live status | ActivityKit Live Activities |
 | Telemetry | TelemetryDeck Swift SDK |
 | Project generation | XcodeGen |
@@ -207,10 +207,11 @@ The test suite currently includes:
 Muesli's default design is local-first:
 
 - audio is recorded by the app, not the keyboard extension;
-- transcription runs locally with FluidAudio/CoreML models;
-- saved dictations and meetings stay on device unless future sync features are explicitly enabled;
+- transcription runs locally with FluidAudio and WhisperKit CoreML models;
+- saved dictations and meetings stay on device unless you turn on iCloud Sync (off by default), which syncs them through your private iCloud account;
 - TelemetryDeck events avoid audio, transcript text, and user-provided content;
-- cloud summary providers are optional and separate from local transcription.
+- cloud summary providers are optional and separate from local transcription;
+- diagnostics shipping is off by default. When you turn it on (Settings > Privacy and Sync > Diagnostics), the app sends its event log (what happened and when, never transcripts, rewrites, text, audio, contacts or your device name) only to the server you set under AI Services, over HTTPS. See [docs/diagnostics-shipping.md](docs/diagnostics-shipping.md) for exactly what is sent, and [docs/diagnostics-receiver.md](docs/diagnostics-receiver.md) to run your own receiver.
 
 Review [Muesli/PrivacyInfo.xcprivacy](Muesli/PrivacyInfo.xcprivacy) and [MuesliKeyboard/PrivacyInfo.xcprivacy](MuesliKeyboard/PrivacyInfo.xcprivacy) for the current privacy manifests.
 

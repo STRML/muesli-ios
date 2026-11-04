@@ -6,6 +6,9 @@ import XCTest
 final class KeyboardSessionKeeperTests: XCTestCase {
     @MainActor
     func testCoordinatorRefreshesStandbyReadinessAndMicOffStopsHeartbeat() async throws {
+        guard ProcessInfo.processInfo.environment["MUESLI_HARDWARE_AUDIO_TESTS"] == "1" else {
+            throw XCTSkip("Opens the real microphone engine. Set TEST_RUNNER_MUESLI_HARDWARE_AUDIO_TESTS=1 to run it.")
+        }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw XCTSkip("Microphone permission is required for the standby integration test")
         }
@@ -73,6 +76,15 @@ final class KeyboardSessionKeeperTests: XCTestCase {
         let time = AVAudioTime(sampleTime: 0, atRate: 16_000)
 
         KeyboardSessionKeeper.discardAudioTap(buffer, when: time)
+    }
+}
+
+final class KeyboardSessionKeeperRouteTests: XCTestCase {
+    func testOnlyTheFormatNotSupportedCodeTriggersTheOutputEnabledRetry() {
+        let domain = "com.apple.coreaudio.avfaudio"
+        XCTAssertTrue(KeyboardSessionKeeper.isFormatNotSupported(NSError(domain: domain, code: -10868)))
+        XCTAssertFalse(KeyboardSessionKeeper.isFormatNotSupported(NSError(domain: domain, code: -10851)))
+        XCTAssertFalse(KeyboardSessionKeeper.isFormatNotSupported(NSError(domain: NSOSStatusErrorDomain, code: -10868)))
     }
 }
 

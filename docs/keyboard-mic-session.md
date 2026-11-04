@@ -30,6 +30,13 @@ Idle audio callbacks refresh background-start readiness. The audio tap is create
 in a nonisolated context so the audio thread does not inherit main-actor isolation.
 Permission completion checks ownership before starting cancelled audio work.
 
+## Truthful state after an update, a kill or a crash
+
+Every request the app works on carries the boot id of the app process, the app publishes a heartbeat and a readiness
+record, and the keyboard shows listening, writing or ready only when a live owner confirms it. A request whose owner
+is gone is shown as idle and ended once, atomically. The first load after an update has a Preparing screen and a
+prompt to go back. See `docs/keyboard-readiness.md`.
+
 ## Shared handoff rules
 
 Both processes apply `KeyboardHandoffState.accepts` inside a SQLite transaction.
@@ -161,3 +168,122 @@ Startup uses the normal recorder path; saved experimental preferences are no lon
 Failed recorder startup discards only that attempt's audio files. The session
 checkpoint manifest must survive retries so Stop can finalize the successful
 attempt. Full recording cancellation still removes the checkpoint directory.
+
+## Two-pass dictation
+
+When the streaming model produces partials, the keyboard shows them in a one-line
+preview in the status line under the controls: gray, truncated from the left so the
+newest words stay visible, with the recording dot and elapsed time. With "Type live
+into the field" on (the default) the same words are also typed into the host field as
+marked text; see "Live typing" below. With it off, or in a host that cannot show marked
+text, the preview is never written to the host field.
+
+On release the full-clip pass always runs (`runKeyboardTranscriptionJob`: on-device
+beside the remote endpoint inside its budget), and only its text is inserted, once:
+it replaces the live words, or goes in at the cursor when nothing was typed live.
+The preview dims with a shimmer meanwhile and clears when the result lands.
+`FinalTextPolicy` falls back to the streaming text when that pass fails, times out
+or comes back empty. When both are empty nothing is inserted. Cancellation never
+falls back. A long voice note keeps its streaming text without a second pass, and
+notepad bursts keep their own path.
+
+Partials come from Parakeet Realtime EOU 120M (`LivePreviewEnginePolicy`):
+
+- When it is the selected model, the one engine streams and runs the final pass.
+- Otherwise a dedicated preview engine streams beside the selected model for keyboard
+  dictations, fed from the persistent mic segment (`KeyboardSessionKeeper`) or the
+  checkpointing recorder. Action Button, in-app dictation and notepad bursts do not load it.
+- It runs only when the EOU model is downloaded. Settings offers
+  "Download live preview model (224 MB)" under the model picker while it is missing,
+  and waits while another model downloads (the download service runs one at a time).
+- It loads on the first dictation that uses it, and the streaming session starts inside
+  the buffer task, so loading never delays recording. A memory warning unloads it when
+  idle, or after the dictation it is streaming (`LivePreviewResidency`). Selecting EOU as
+  the model, or removing EOU, releases the dedicated copy.
+- Its text is only ever the preview and the short-dictation fallback. A long voice note
+  streamed by it still gets the selected model's pass, as before.
+
+## Keyboard layout and the Dictate page during a dictation
+
+Settings, Keyboard has a "Keyboard layout" row: **Full** (default) or **Minimal**. It is stored as
+`muesli.keyboard.layout` and published in `KeyboardTypingSettings.layout` through the shared store,
+like Autocorrect and live typing.
+
+- **Full**: the Type page (QWERTY, suggestion strip, autocorrect, Record and Fix) and the Dictate page,
+  which a 3 s hold on the Record key opens. The last page chosen is remembered.
+- **Minimal**: the Dictate page only. No Type page, no hold, no suggestion strip, no ABC key, and the
+  remembered page is neither read nor written, so switching back to Full finds it as it was.
+- Both keep the 262 pt shared height. Setup verification forces the Dictate page in both layouts.
+- The keyboard reads the layout once per appearance (`viewWillAppear`, before the launch snapshot), so a
+  change in Settings shows the next time the keyboard opens. The `typingSettingsChanged` event still
+  updates autocorrect and live typing at once, but never the layout.
+- Without Full Access the shared store is unreachable, the read fails, and the keyboard is Full. The
+  same holds for a missing, unknown or wrongly typed value; a bad layout value does not cost the user
+  their autocorrect or live-typing choice.
+
+While a dictation records or transcribes in Full, the keyboard shows the Dictate page (the view Minimal always
+shows: big pill, stop key, punctuation, globe), and the Type page returns when the dictation ends (inserted,
+failed, cancelled, copy required). `TypingSurface.resolve` decides it from the dictation phase.
+
+- It is derived, never stored: the remembered page (`keyboard.selectedSurface`) is untouched, so the page the
+  user chose is the page they get back.
+- It starts on `recording`, not `requested`, so a start that fails never flashes the Dictate page. It stays
+  through `transcribing`, which includes the live-typing final replacement (`resultReady` is mapped to
+  transcribing).
+- A user who holds the Dictate page by choice is not moved.
+- ABC on the Dictate page (Full only) is honoured: the Type page stays for the rest of that dictation (letters
+  are there again, and a typed letter yields the live words as in PR 18) and the next dictation switches again.
+  This flag lives in memory and ends with the dictation; a keyboard recreated mid-dictation shows the Dictate page.
+
+While the Dictate page is up for a dictation, letters and shift do not exist, so the live-typing rows that start
+from a typed letter apply only after ABC. Its space, return, punctuation and delete keys still take the live words
+out of the field and the dictation continues strip-only (`KeyboardDictationSurfaceTypingTests`).
+
+## Live typing
+
+With "Live typing" on (Settings, Keyboard; on by default; stored as
+`muesli.keyboard.liveTyping` and read by the keyboard from `KeyboardTypingSettings.liveTyping`
+in the shared store), the streaming words appear in the host field as the user speaks,
+the way system dictation does, and the final text replaces them.
+
+API: `UITextDocumentProxy.setMarkedText(_:selectedRange:)` and `unmarkText()`
+(`UIInputViewController.h`, iOS 13.0; "Setting marked text either replaces the existing
+marked text or, if none is present, inserts it in place of the current input location").
+Every update replaces the whole marked range (no diffing); the cursor goes at the end
+(`selectedRange` counts UTF-16 units). The pure logic is `LiveTypingSession`
+(Shared/DictationPolicy); `KeyboardLiveTyper` performs it on the main actor, and
+`ProxyLiveTypingHost` is the proxy adapter.
+
+- Updates are coalesced to about six writes a second (`LiveTypingThrottle`); only the newest
+  text is written, in order, and only when it changed. Empty partials never erase the words.
+- A capability probe runs on the first words: the proxy must show them at the end of
+  `documentContextBeforeInput` (compared ignoring case, smart punctuation and non-breaking
+  spaces) with `documentContextAfterInput` unchanged, then the same words are marked again and
+  the context must not grow. The proxy is an out-of-process snapshot, so the probe waits for
+  `textDidChange` or 0.35 s. A host that fails is cleared with `setMarkedText("")` and
+  `unmarkText()` (never `deleteBackward`, which would eat the user's own text on a host that
+  ignored the marking) and the dictation falls back to strip-only with
+  `live_typing.unsupported reason=...` in the diagnostics log.
+- The final text replaces the marked range and unmarks in one step. If the final pass failed
+  the result is the streaming text, so the same path unmarks it.
+- Cancel (the X, or the app) removes the marked words. A failed dictation or a result that
+  went to the clipboard leaves them as plain text.
+- Measured on a real `UITextView` (iOS 27 simulator): `insertText` over marked text replaces
+  it and `deleteBackward` over it removes the whole range. So before any other edit (a typed
+  key, backspace, an older queued insertion, setup verification) the keyboard takes the words
+  out and the dictation continues strip-only; the final then goes in at the cursor, after
+  whatever the user typed.
+- Hiding the keyboard takes the words out too, so none dangles and a recreated keyboard that
+  replays the delivery cannot insert them a second time.
+- If the cursor moves, the selection changes, the field changes or the host edits the words
+  (seen after the fact, so they cannot be removed), the words stay as plain text and the final
+  is withheld instead of inserted next to them. The status line says so; the full text is in
+  Muesli.
+- A selection at the start of the dictation keeps live typing off for that dictation.
+- Past 1,500 characters of marked text (above anything a 60 s dictation produces), finished
+  sentences are committed as plain text so the host does not re-lay-out a huge range. The final
+  then replaces only the marked tail when it extends the committed text, and otherwise deletes
+  and retypes it when the field still ends with exactly that text (up to 3,000 characters),
+  and is withheld if not.
+- Voice edits (Quill) are not typed live.
+- Autocorrect never sees the words: it only judges a word typed key by key.

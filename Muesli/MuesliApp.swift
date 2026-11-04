@@ -9,7 +9,7 @@ struct MuesliApp: App {
     private var isUITesting: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains(MuesliAppConstants.uiTestingLaunchArgument)
-            || (Bundle.main.bundleIdentifier == "com.phequals7.muesli.ios.dev"
+            || (Bundle.main.bundleIdentifier == "com.samuelreed.muesli.ios.dev"
                 && ProcessInfo.processInfo.arguments.contains("--muesli-validate-models"))
         #else
         false
@@ -19,6 +19,7 @@ struct MuesliApp: App {
     init() {
         _coordinator = State(initialValue: DictationCoordinator())
         AppTelemetry.configure()
+        DiagnosticsSystemObservers.install()
     }
 
     var body: some Scene {
@@ -43,6 +44,7 @@ struct MuesliApp: App {
                 }
                 #endif
                 .task {
+                    DiagnosticsShipper.shared.settingsChanged()
                     #if DEBUG
                     await ModelDownloadDeviceValidation.runIfRequested()
                     #endif
@@ -80,6 +82,10 @@ struct MuesliApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     coordinator.recordCaptureLifecycle("scene.\(phase)")
+                    if phase == .background {
+                        DiagnosticsShipper.shared.sceneDidEnterBackground()
+                        coordinator.prepareTripDidEnterBackground()
+                    }
                     if phase == .active {
                         coordinator.refreshAudioImports()
                         coordinator.refreshDownloadedModels()
@@ -89,8 +95,9 @@ struct MuesliApp: App {
                         #endif
                     }
                     if phase == .active, !isUITesting {
+                        coordinator.reconcileKeyboardMicActivity()
                         coordinator.reconcileMeetingRuntime(reason: "foreground")
-                        coordinator.prewarmModelIfNeeded(reason: "foreground")
+                        coordinator.prewarmModelIfNeeded(.foreground)
                         coordinator.syncICloudTextIfEnabled(reason: "foreground")
                         coordinator.recoverLongVoiceNotesIfNeeded()
                     }
