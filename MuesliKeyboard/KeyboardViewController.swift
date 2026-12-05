@@ -132,6 +132,7 @@ final class KeyboardViewController: UIInputViewController {
         controller.systemDictationEnabled = SystemDictation.isEnabled
         observeSystemDictation()
         isKeyboardPresented = true
+        refreshHostBundleID()
         hasEnteredAppearance = true
         hasActivatedKeyboardRuntime = false
         stableGeometryFrameCount = 0
@@ -153,6 +154,17 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         refreshSystemGlobeNeed()
+        // The parent is attached by now on some iOS versions even if it was not in viewWillAppear.
+        refreshHostBundleID()
+    }
+
+    /// Read the host app's bundle id again: the parent can attach after `viewWillAppear`.
+    private func refreshHostBundleID() {
+        #if DEBUG
+        HostAppDiscovery.dumpRelatedMembers(of: self, label: "self")
+        if let parent { HostAppDiscovery.dumpRelatedMembers(of: parent, label: "parent") }
+        #endif
+        controller.hostBundleID = HostAppDiscovery.discover(from: self)
     }
 
     /// `needsInputModeSwitchKey` can change with a hardware keyboard, rotation or a new device state.

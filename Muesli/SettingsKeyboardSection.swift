@@ -74,6 +74,13 @@ extension SettingsView {
                     .frame(minHeight: 44)
                 }
                 Divider().overlay(MuesliTheme.surfaceBorder)
+                SettingsToggleRow(
+                    icon: "arrow.uturn.backward",
+                    title: "Return to the previous app after starting",
+                    detail: "After the keyboard starts a recording, switch back to the app you were typing in. Works only for apps Muesli recognizes; otherwise swipe back as usual.",
+                    isOn: $returnToHostApp
+                )
+                Divider().overlay(MuesliTheme.surfaceBorder)
                 SettingsKeyboardMicAutoOffRow(
                     minutes: keyboardMicAutoOffBinding,
                     isAvailable: keyboardSessionMode

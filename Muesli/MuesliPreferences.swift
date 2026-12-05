@@ -8,6 +8,7 @@ enum MuesliPreferences {
     static let liveActivitiesForKeyboardMicKey = "muesli.liveActivities.keyboardMic"
 
     static let keyboardSessionModeKey = "muesli.keyboardSession.enabled"
+    static let returnToHostAppKey = "muesli.keyboardSession.returnToPreviousApp"
     static let keyboardMicAutoOffMinutesKey = "muesli.keyboardSession.autoOffMinutes"
     static let keyboardAutocorrectKey = "muesli.keyboard.autocorrect"
     static let keyboardLiveTypingKey = "muesli.keyboard.liveTyping"
@@ -112,6 +113,11 @@ enum MuesliPreferences {
 
     static var keyboardSessionModeEnabled: Bool {
         bool(for: keyboardSessionModeKey, defaultValue: true)
+    }
+
+    /// Off by default: after a keyboard-started recording is running, switch back to the app the user was in.
+    static var returnToHostAppEnabled: Bool {
+        bool(for: returnToHostAppKey, defaultValue: false)
     }
 
     static var fillerWordRemovalEnabled: Bool {
