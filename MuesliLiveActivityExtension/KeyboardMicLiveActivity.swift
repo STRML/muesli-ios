@@ -17,7 +17,7 @@ struct KeyboardMicLiveActivity: Widget {
                     Image(systemName: "mic.slash.fill")
                         .accessibilityLabel("Muesli microphone off")
                 } else {
-                    LiveActivityMicrophoneMark()
+                    LiveActivityLeadingMark()
                         .accessibilityLabel("Muesli microphone on")
                 }
             } compactTrailing: {

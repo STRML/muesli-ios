@@ -508,7 +508,7 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
     private func transcribeWithCohere(
         audioURL: URL,
         progress: (@Sendable (TranscriptionProgressUpdate) -> Void)?
-    ) async throws -> DetailedTranscriptionResult {
+    ) async throws -> UnguardedTranscription {
         let model = selectedModel
         let generation = modelGeneration
         guard model.cohereVariant != nil else { throw CancellationError() }
@@ -535,7 +535,7 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
         try Task.checkCancellation()
         guard generation == modelGeneration, selectedModel == model else { throw CancellationError() }
         progress?(.init(fractionCompleted: 1, message: "Transcription complete"))
-        return DetailedTranscriptionResult(
+        return UnguardedTranscription(
             text: output.text.trimmingCharacters(in: .whitespacesAndNewlines),
             duration: Double(samples.count) / 16_000,
             tokens: output.tokens

@@ -19,7 +19,7 @@ final class InKeyboardDictationTests: XCTestCase {
             .appendingPathComponent("in-keyboard-dictation-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let bus = BufferedEventBus()
-        store = SharedStore(containerURL: directory, eventPoster: bus)
+        store = LiveAppFixture.store(directory: directory, bus: bus)
         controller = KeyboardController(store: store, eventBus: bus)
         engine = FakeInKeyboardDictation()
         controller.inKeyboardDictation = engine

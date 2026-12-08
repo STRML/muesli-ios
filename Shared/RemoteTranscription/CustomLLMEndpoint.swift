@@ -23,15 +23,17 @@ enum CustomLLMEndpoint {
     }
 
     private static func url(from value: String, appending route: String) -> URL? {
-        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        while text.hasSuffix("/") { text.removeLast() }
-        for known in [chatSuffix, transcriptionsSuffix, diagnosticsSuffix] where text.hasSuffix(known) {
-            text.removeLast(known.count)
-        }
-        guard let components = URLComponents(string: text + route),
-              components.scheme == "https",
+        guard var components = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https",
               let host = components.host, !host.isEmpty
         else { return nil }
+        var path = components.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        for known in [chatSuffix, transcriptionsSuffix, diagnosticsSuffix] where path.hasSuffix(known) {
+            path.removeLast(known.count)
+        }
+        path += route
+        components.percentEncodedPath = path
         return components.url
     }
 }
