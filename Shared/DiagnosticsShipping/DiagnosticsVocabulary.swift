@@ -50,6 +50,17 @@ enum DiagnosticsVocabulary {
         // Autocorrect (Shared/KeyboardTyping/TypingAutocorrectDiagnostics.swift): why a word was left alone.
         // Reasons, lengths and flags only, never the word or a guess.
         "autocorrect.declined",
+        // Upstream in-keyboard dictation, audio session reuse, and meeting startup events.
+        "audioSession.reused",
+        "inline.abandoned", "inline.appleSpeechEnded", "inline.cancelled", "inline.captureEnded",
+        "inline.completed", "inline.dismissedWithModelAudio", "inline.engine", "inline.failed",
+        "inline.fallback", "inline.modelFailed", "inline.reachedModelLimit", "inline.start",
+        "meeting.audioStarted", "meeting.vadReady",
+        "parakeet.loadFailed", "parakeet.loading", "parakeet.memoryWarning", "parakeet.ready",
+        "parakeet.retryAfterUnfinishedLoad", "parakeet.skipped", "parakeet.skippedAfterFailedLoad",
+        "parakeet.skippedTranscribe", "parakeet.transcribed", "parakeet.transcribing",
+        "parakeet.transcribingWithLittleMemory", "parakeet.waitedForLoad",
+        "recording.modelNotReady",
     ]
 
     static let keyRules: [String: DiagnosticsValueRule] = {

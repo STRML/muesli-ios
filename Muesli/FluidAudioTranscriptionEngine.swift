@@ -502,7 +502,7 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
     private func transcribeWithCohere(
         audioURL: URL,
         progress: (@Sendable (TranscriptionProgressUpdate) -> Void)?
-    ) async throws -> DetailedTranscriptionResult {
+    ) async throws -> UnguardedTranscription {
         let onCPU = await Self.shouldUseCPUForMLX()
         let samples = try AudioConverter().resampleAudioFile(audioURL)
         let engine = try await loadedCohereEngine(onCPU: onCPU) { fraction, message in
@@ -518,7 +518,7 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
         }
         try Task.checkCancellation()
         progress?(.init(fractionCompleted: 1, message: "Transcription complete"))
-        return DetailedTranscriptionResult(
+        return UnguardedTranscription(
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
             duration: Double(samples.count) / 16_000,
             tokens: []

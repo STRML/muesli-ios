@@ -204,7 +204,7 @@ final class MuesliSmokeUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["islandPreview.copyPublished"].waitForExistence(timeout: 30),
                       "Fixture did not publish copy state before backgrounding")
         XCUIDevice.shared.press(.home)
-        expandIsland()
+        expandIslandNow()
         let copy = springboard.buttons["Open to copy"].firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 30), "Completed preview did not expose the copy link")
         captureActionButton(springboard, name: "Dynamic Island transcript ready to copy")

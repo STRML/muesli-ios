@@ -146,6 +146,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        controller.typing.releaseMemory()
         guard controller.isInKeyboardCaptureActive == false else { return }
         KeyboardDiagnosticsLog.record("parakeet.memoryWarning", [
             "footprintMB": String(KeyboardParakeetEngine.footprint() / 1_048_576)
@@ -228,11 +229,6 @@ final class KeyboardViewController: UIInputViewController {
         super.selectionDidChange(textInput)
         refreshTypingTraits()
         controller.liveTypingHostDidChange()
-    }
-
-    override func didReceiveMemoryWarning() {
-        super.didReceiveMemoryWarning()
-        controller.typing.releaseMemory()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
