@@ -239,6 +239,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
             try installCompletedModel(tx, spec: spec)
             return
         }
+        try Self.ensureBackupExcludedParentIfNeeded(for: spec)
         let stage = tx.stagingDirectory(for: spec.repoRoot)
         for file in tx.manifest.files where !tx.completed.contains(file.localPath) && running[file.localPath] == nil {
             let destination = stage.appendingPathComponent(file.localPath)
@@ -267,6 +268,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
     }
 
     private func installCompletedModel(_ tx: ModelDownloadTransaction, spec: ModelDownloadSpec) throws {
+        try Self.ensureBackupExcludedParentIfNeeded(for: spec)
         let stage = tx.stagingDirectory(for: spec.repoRoot)
         for file in tx.manifest.files { try ModelDownloadManifest.validate(file, at: stage.appendingPathComponent(file.localPath)) }
         transaction?.phase = .installing
@@ -320,6 +322,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
             guard (200..<300).contains(response.statusCode),
                   tx.manifest.source != .mirror || response.url == file.remoteURL else { throw ModelDownloadValidationError.badResponse }
             try ModelDownloadManifest.validate(file, at: location)
+            try Self.ensureBackupExcludedParentIfNeeded(for: spec)
             let destination = tx.stagingDirectory(for: spec.repoRoot).appendingPathComponent(file.localPath)
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
@@ -523,7 +526,26 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
     }
 
 
+    static func excludeDirectoryFromBackup(_ directory: URL) throws {
+        var mutableDirectory = directory
+        try FileManager.default.createDirectory(
+            at: mutableDirectory,
+            withIntermediateDirectories: true
+        )
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutableDirectory.setResourceValues(values)
+    }
+
+    private static func ensureBackupExcludedParentIfNeeded(for spec: ModelDownloadSpec) throws {
+        guard spec.model.cohereVariant != nil else { return }
+        try excludeDirectoryFromBackup(spec.repoRoot.deletingLastPathComponent())
+    }
+
     private static func finalizeDownloadedModel(_ model: LocalTranscriptionModel) throws {
+        if let spec = ModelDownloadSpec(model: model) {
+            try ensureBackupExcludedParentIfNeeded(for: spec)
+        }
         if let whisperVariant = model.whisperVariant {
             try WhisperKitTranscriptionRuntime.markDownloadComplete(
                 at: WhisperKitTranscriptionRuntime.modelDirectory(for: whisperVariant)
@@ -704,11 +726,27 @@ struct ModelDownloadSpec: Sendable {
             ]
             requiredSupportingFiles = ["config.json", "generation_config.json"]
             repoRoot = WhisperKitTranscriptionRuntime.modelDirectory(for: whisperVariant)
+        case .cohereTranscribe2, .cohereTranscribe2Nano:
+            guard let variant = model.cohereVariant else { return nil }
+            remotePath = variant.repository
+            subPath = nil
+            requiredModels = []
+            requiredSupportingFiles = CohereTranscribeVariant.requiredSupportingFiles
+            repoRoot = fluidAudioModelsRoot
+                .appendingPathComponent("Cohere", isDirectory: true)
+                .appendingPathComponent(variant.cacheFolderName, isDirectory: true)
         }
     }
 
-    // Match the macOS validated dense GPU artifact rather than a moving Phonon main.
-    var revision: String { model == .phonon25 ? "a042ef89966d289df295709b58ffdabb50bd2510" : "main" }
+    // Pin validated artifacts rather than moving main branches.
+    var revision: String {
+        switch model {
+        case .phonon25: "a042ef89966d289df295709b58ffdabb50bd2510"
+        case .cohereTranscribe2: CohereTranscribeVariant.standard.revision
+        case .cohereTranscribe2Nano: CohereTranscribeVariant.nano.revision
+        default: "main"
+        }
+    }
 
     func destinationURL(for localPath: String) -> URL {
         repoRoot.appendingPathComponent(localPath)
