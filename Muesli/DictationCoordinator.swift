@@ -803,6 +803,7 @@ final class DictationCoordinator {
         let transition = MeetingLifecycleReducer.transition(previousState, event: event)
         meetingLifecycleState = transition.state
         if transition.accepted {
+            historySnapshotGeneration &+= 1
             publishKeyboardModelCatalog()
         }
         if !transition.accepted {
@@ -825,6 +826,7 @@ final class DictationCoordinator {
         let transition = VoiceNoteLifecycleReducer.transition(previousState, event: event)
         voiceNoteLifecycleState = transition.state
         if transition.accepted {
+            historySnapshotGeneration &+= 1
             publishKeyboardModelCatalog()
         }
         if !transition.accepted {
@@ -3025,8 +3027,9 @@ final class DictationCoordinator {
             }.value
             guard !Task.isCancelled else { return }
             self.historyRefreshTask = nil
-            // Drop any snapshot whose read started before a synchronous refresh or new meeting lifecycle.
-            if self.historySnapshotGeneration == generation {
+            let hasNewerRequest = self.historyRefreshRequests != requestedAt
+            // Apply only if no sync refresh, meeting lifecycle transition, or newer save request superseded this read.
+            if self.historySnapshotGeneration == generation, !hasNewerRequest {
                 switch result {
                 case .success(let snapshot):
                     self.applyHistorySnapshot(snapshot)
@@ -3034,7 +3037,7 @@ final class DictationCoordinator {
                     self.statusText = error.localizedDescription
                 }
             }
-            if self.historyRefreshRequests != requestedAt {
+            if hasNewerRequest {
                 self.requestHistoryRefresh()
             }
         }

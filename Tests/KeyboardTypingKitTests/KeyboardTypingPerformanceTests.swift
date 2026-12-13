@@ -97,7 +97,8 @@ final class KeyboardTypingPerformanceTests: XCTestCase {
         XCTAssertEqual(engine.state.suggestions.first?.text, "the")
 
         builder.setLexicon([TypingLexiconEntry(userInput: "th", documentText: "Thanks!")])
-        engine.documentDidChange()
+        // Even a plain traits echo (which does not clear lastRefreshKey) must see the new sourceGeneration.
+        engine.apply(traits: engine.state.traits)
         XCTAssertEqual(engine.state.suggestions.first?.text, "Thanks!")
     }
 }

@@ -60,6 +60,39 @@ final class HistoryRefreshTests: XCTestCase {
         XCTAssertEqual(counter.count, 2)
     }
 
+    func testMidReadMutationSkipsApplyingTheSupersededSnapshot() async throws {
+        let coordinator = DictationCoordinator(store: store)
+        let counter = ReadCounter()
+        let started1 = ReadGate()
+        let release1 = ReadGate()
+        let started2 = ReadGate()
+        let release2 = ReadGate()
+        let stale = snapshot([result("Stale", at: 1)])
+        let fresh = snapshot([result("Fresh", at: 2)])
+        coordinator.historySnapshotLoader = {
+            let read = counter.bump()
+            if read == 1 {
+                started1.open()
+                release1.wait()
+                return stale
+            }
+            started2.open()
+            release2.wait()
+            return fresh
+        }
+
+        coordinator.requestHistoryRefresh()
+        await started1.waitAsync()
+        coordinator.requestHistoryRefresh()
+        release1.open()
+        await started2.waitAsync()
+        XCTAssertTrue(coordinator.dictationHistory.isEmpty, "stale snapshot must not be applied once a newer refresh is queued")
+
+        release2.open()
+        await waitUntil { coordinator.dictationHistory.map(\.text) == ["Fresh"] }
+        XCTAssertEqual(counter.count, 2)
+    }
+
     func testNoOpRefreshKeepsThePublishedHistoryAndRevision() throws {
         try store.saveResult(result("Saved note", at: 10))
         let coordinator = DictationCoordinator(store: store)
