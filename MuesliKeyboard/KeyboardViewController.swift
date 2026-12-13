@@ -179,6 +179,7 @@ final class KeyboardViewController: UIInputViewController {
         // shows the next time the keyboard opens. Without Full Access this read fails and the keyboard is Full.
         controller.loadTypingSettings(appliesLayout: true)
         controller.isLaunchSettled = false
+        controller.defersLiveTyping = true
         controller.prepareInitialPresentationState()
         refreshLaunchSnapshot()
         launchSnapshotView.isHidden = false
@@ -382,6 +383,7 @@ private extension KeyboardViewController {
                     hasActivatedRuntime: self.hasActivatedKeyboardRuntime
                   ) else { return }
             self.controller.currentFullAccess = { [weak self] in self?.hasFullAccess ?? false }
+            self.controller.defersLiveTyping = false
             self.controller.startObservingSharedState(hasOpenAccess: self.hasFullAccess)
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in

@@ -59,4 +59,12 @@ final class TypingEditCostTests: XCTestCase {
         XCTAssertEqual(cost("the", ""), 3)
         XCTAssertEqual(cost("", ""), 0)
     }
+
+    func testInteriorBrushedNeighborKeyIsCheaperThanUnrelatedDeletion() {
+        // "tghis" -> "this": interior 'g' neighbours both 't' and 'h'.
+        XCTAssertEqual(cost("tghis", "this"), TypingEditWeights().neighborDeletion, accuracy: 1e-9)
+        XCTAssertLessThan(cost("tghis", "this"), cost("txhis", "this"))
+        // Boundary extra letters ("vibes" -> "vibe") keep the full deletion cost so plurals/prefixes stay safe.
+        XCTAssertEqual(cost("vibes", "vibe"), TypingEditWeights().deletion, accuracy: 1e-9)
+    }
 }

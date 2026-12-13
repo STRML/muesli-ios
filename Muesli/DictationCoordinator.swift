@@ -73,6 +73,8 @@ final class DictationCoordinator {
     private var lastRealtimeDictationTask: Task<Bool, Never>?
     /// Parakeet Realtime EOU beside a non-streaming selected model, so keyboard dictation shows live words.
     private let livePreviewEngine = FluidAudioTranscriptionEngine()
+    /// On-device Apple Speech fallback when neither the selected model nor Parakeet EOU can stream.
+    private var appleSpeechLivePreview: AppleSpeechLivePreviewSession?
     private var livePreviewResidency = LivePreviewResidency()
     private(set) var isLivePreviewModelDownloading = false
     private(set) var livePreviewDownloadProgress: Double?
@@ -5468,6 +5470,9 @@ final class DictationCoordinator {
     /// so loading the preview model never delays the recording; buffers queue in the pipe meanwhile.
     private func beginRealtimeDictationStream(_ choice: LivePreviewEnginePolicy.Choice) async -> RealtimeAudioBufferPipe? {
         guard choice.streams else { return nil }
+        if choice == .appleSpeech {
+            return beginAppleSpeechLivePreviewStream()
+        }
         let streamEngine: FluidAudioTranscriptionEngine
         if choice == .dedicated {
             streamEngine = livePreviewEngine
@@ -5505,6 +5510,19 @@ final class DictationCoordinator {
                         parameters: ["surface": "dictation", "engine": choice == .dedicated ? "preview" : "selected"]
                     )
                 }
+                // If the dedicated preview engine failed to start, fall back to on-device Apple Speech
+                // so the user still gets live words while the selected model produces the final pass.
+                if choice == .dedicated,
+                   let self,
+                   self.isCurrentRealtimeStream(token),
+                   let fallback = self.startAppleSpeechFallback(token: token) {
+                    self.isRealtimeDictationSessionReady = true
+                    for await audioBuffer in pipe.stream {
+                        guard self.isCurrentRealtimeStream(token) else { break }
+                        fallback.append(audioBuffer.buffer)
+                    }
+                    return false
+                }
                 // Keep draining so queued audio is released; the final pass still runs on the full clip.
                 for await _ in pipe.stream {}
                 return false
@@ -5541,9 +5559,62 @@ final class DictationCoordinator {
         return pipe
     }
 
+    /// Streams live words with on-device Apple Speech when no Core ML streaming model is available.
+    private func beginAppleSpeechLivePreviewStream() -> RealtimeAudioBufferPipe? {
+        let token = realtimeStreamGeneration.advance()
+        guard let session = startAppleSpeechFallback(token: token) else {
+            realtimeStreamGeneration.invalidate()
+            return nil
+        }
+        let pipe = RealtimeAudioBufferPipe()
+        realtimeDictationBufferPipe = pipe
+        realtimeDictationEngine = nil
+        realtimeDictationStreamIsFromFinalModel = false
+        isRealtimeDictationSessionReady = true
+        let predecessor = lastRealtimeDictationTask
+        let task = Task { [weak self, pipe, session] in
+            _ = await predecessor?.value
+            for await audioBuffer in pipe.stream {
+                guard self?.isCurrentRealtimeStream(token) == true else { break }
+                session.append(audioBuffer.buffer)
+            }
+            return true
+        }
+        realtimeDictationProcessingTask = task
+        lastRealtimeDictationTask = task
+        return pipe
+    }
+
+    private func startAppleSpeechFallback(token: Int) -> AppleSpeechLivePreviewSession? {
+        appleSpeechLivePreview?.stop()
+        let session = AppleSpeechLivePreviewSession()
+        guard session.start(onPartial: { [weak self] text in
+            self?.updateRealtimeDictationPartial(text, token: token)
+        }) else {
+            return nil
+        }
+        appleSpeechLivePreview = session
+        return session
+    }
+
     /// Ends the stream after the recorder stopped and returns what it heard (already post-processed).
     private func endRealtimeDictationStream() async throws -> (text: String, isFromFinalModel: Bool) {
         let isFromFinalModel = realtimeDictationStreamIsFromFinalModel
+        if let applePreview = appleSpeechLivePreview {
+            let pipe = realtimeDictationBufferPipe
+            let task = realtimeDictationProcessingTask
+            let streamEngine = realtimeDictationEngine
+            pipe?.finish()
+            if let task { _ = await BoundedWait.value(of: task, within: .milliseconds(250)) }
+            let previewText = applePreview.finish()
+            guard appleSpeechLivePreview === applePreview else {
+                return ("", false)
+            }
+            resetRealtimeDictationStreamState()
+            if let streamEngine { finishLivePreviewResidency(for: streamEngine) }
+            let fallback = previewText.isEmpty ? liveDictationTranscript : previewText
+            return (postProcessTranscript(fallback), false)
+        }
         guard let pipe = realtimeDictationBufferPipe,
               let task = realtimeDictationProcessingTask,
               let streamEngine = realtimeDictationEngine
@@ -5605,6 +5676,8 @@ final class DictationCoordinator {
     private func resetRealtimeDictationStreamState() {
         realtimeStreamGeneration.invalidate()
         isRealtimeDictationSessionReady = false
+        appleSpeechLivePreview?.stop()
+        appleSpeechLivePreview = nil
         realtimeDictationBufferPipe = nil
         realtimeDictationProcessingTask = nil
         realtimeDictationEngine = nil
@@ -5806,7 +5879,8 @@ final class DictationCoordinator {
             selectedModelStreams: selectedTranscriptionModel.supportsRealtimeStreaming,
             isKeyboardDictation: source == "keyboard",
             startsAsNotepad: startsAsNotepad,
-            previewModelDownloaded: LocalTranscriptionModel.parakeetRealtimeEou120m.isDownloaded
+            previewModelDownloaded: LocalTranscriptionModel.parakeetRealtimeEou120m.isDownloaded,
+            appleSpeechAvailable: AppleSpeechLivePreviewSession.isAvailable
         )
         let longModeThreshold = startsAsNotepad
             ? VoiceNoteRecordingSchedule.checkpointIntervalSeconds

@@ -154,8 +154,12 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
         else { return [] }
         guard let language = resolvedLanguage() else { return [] }
         var candidates: [String] = []
-        if TypingLanguageResolver.baseCode(of: language) == "en", let contraction = TypingContractions.correction(for: word) {
-            candidates.append(contraction)
+        if TypingLanguageResolver.baseCode(of: language) == "en" {
+            if let contraction = TypingContractions.correction(for: word) {
+                candidates.append(contraction)
+            } else if let typoFix = TypingCommonTypos.correction(for: word) {
+                candidates.append(typoFix)
+            }
         }
         let checker = resolvedChecker()
         if checker.isMisspelled(word, language: language) {
@@ -183,12 +187,23 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
         let checker = resolvedChecker()
         let completions = checker.completions(forPartial: partial, language: language)
             .map { TypingSuggestion(text: matchCase($0, to: partial), kind: .completion) }
-        guard checker.isMisspelled(partial, language: language) else { return completions }
+        var tableFix: [TypingSuggestion] = []
+        if TypingLanguageResolver.baseCode(of: language) == "en" {
+            if let contraction = TypingContractions.correction(for: partial) {
+                tableFix.append(TypingSuggestion(text: contraction, kind: .correction))
+            } else if let typoFix = TypingCommonTypos.correction(for: partial) {
+                tableFix.append(TypingSuggestion(text: typoFix, kind: .correction))
+            }
+        }
+        guard checker.isMisspelled(partial, language: language) else {
+            return tableFix + completions
+        }
         let guesses = checker.guesses(forWord: partial, language: language)
-            .map { TypingSuggestion(text: $0, kind: .correction) }
+            .map { TypingSuggestion(text: matchCase($0, to: partial), kind: .correction) }
+        let combinedGuesses = tableFix + guesses
         // Best guess and best completion first: "offi" should offer "office", not only five near-misses.
         return [TypingSuggestion(text: partial, kind: .verbatim)]
-            + guesses.prefix(1) + completions.prefix(1) + guesses.dropFirst() + completions.dropFirst()
+            + combinedGuesses.prefix(1) + completions.prefix(1) + combinedGuesses.dropFirst() + completions.dropFirst()
     }
 
     /// The checker's dictionary for the first language the keyboard can use, or nil when it has none. The answer is

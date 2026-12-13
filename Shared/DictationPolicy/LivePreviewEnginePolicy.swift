@@ -2,16 +2,17 @@ import Foundation
 
 /// Which engine streams the live preview for a dictation.
 ///
-/// The preview is the Parakeet Realtime EOU 120M model. When that is the selected model it already streams, so the
-/// one engine does both jobs. Otherwise a dedicated preview engine runs beside the selected model, only for keyboard
-/// dictations the keyboard can show, and only when the preview model is on the phone. The preview never decides the
-/// final text: the selected model's full-clip pass does.
+/// The preview uses the selected model when it already streams, otherwise the dedicated Parakeet Realtime EOU
+/// 120M model when downloaded, otherwise on-device Apple Speech when authorized and available. The preview never
+/// decides the final text: the selected model's full-clip pass does.
 enum LivePreviewEnginePolicy {
     enum Choice: Sendable, Equatable {
         /// The selected model streams itself (today's realtime path).
         case finalModel
         /// A separate EOU engine streams beside the selected model.
         case dedicated
+        /// On-device Apple Speech streams beside the selected model when the dedicated EOU model isn't downloaded.
+        case appleSpeech
         case off(OffReason)
 
         var streams: Bool {
@@ -25,7 +26,7 @@ enum LivePreviewEnginePolicy {
         case notKeyboard
         /// Notepad bursts have their own path.
         case notepad
-        /// The preview model is not downloaded; Settings offers it.
+        /// Neither the dedicated preview model nor on-device Apple Speech is available.
         case previewModelMissing
     }
 
@@ -33,13 +34,15 @@ enum LivePreviewEnginePolicy {
         selectedModelStreams: Bool,
         isKeyboardDictation: Bool,
         startsAsNotepad: Bool,
-        previewModelDownloaded: Bool
+        previewModelDownloaded: Bool,
+        appleSpeechAvailable: Bool = false
     ) -> Choice {
         if selectedModelStreams { return .finalModel }
         guard isKeyboardDictation else { return .off(.notKeyboard) }
         guard !startsAsNotepad else { return .off(.notepad) }
-        guard previewModelDownloaded else { return .off(.previewModelMissing) }
-        return .dedicated
+        if previewModelDownloaded { return .dedicated }
+        if appleSpeechAvailable { return .appleSpeech }
+        return .off(.previewModelMissing)
     }
 }
 

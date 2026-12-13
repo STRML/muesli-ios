@@ -35,87 +35,7 @@ enum InKeyboardDictationAvailability: Equatable, Sendable {
     }
 }
 
-/// Joins Apple Speech results into one transcript for the whole recording.
-///
-/// On-device dictation ends an utterance after a pause and starts the next
-/// result from empty, so `bestTranscription` only ever holds the latest
-/// utterance. Using it alone inserted just the last sentence. Utterances are
-/// committed when Speech marks one finished (`speechRecognitionMetadata`) or
-/// when a result starts later in the audio than the one before it.
-struct InKeyboardTranscriptAccumulator: Equatable, Sendable {
-    /// Corrections of one utterance keep its start time; a new utterance
-    /// starts at least this much later.
-    static let restartThreshold: TimeInterval = 0.5
-
-    private struct Utterance: Equatable, Sendable {
-        var text: String
-        var start: TimeInterval?
-    }
-
-    private var committed: [Utterance] = []
-    private var current = Utterance(text: "", start: nil)
-
-    var text: String {
-        (committed + [current])
-            .map(\.text)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-
-    /// - Parameters:
-    ///   - start: timestamp of the result's first segment, if any.
-    ///   - endsUtterance: Speech attached utterance metadata to this result.
-    mutating func apply(_ result: String, start: TimeInterval?, endsUtterance: Bool) {
-        let next = Utterance(text: result.trimmingCharacters(in: .whitespacesAndNewlines), start: start)
-        if let first = committed.first, Self.sameStart(start, first.start),
-           Self.extends(next.text, committed.map(\.text).joined(separator: " ")) {
-            // Speech did not restart: this result covers the whole recording.
-            committed = []
-        } else if current.text.isEmpty, let last = committed.last, Self.sameStart(start, last.start),
-                  Self.extends(next.text, last.text) {
-            // A repeat of the utterance just committed (for example the final
-            // result after endAudio()): replace it instead of adding it twice.
-            // Only an exact continuation counts. A looser match ("I like tea."
-            // then "I like coffee.") would delete a real sentence, which is
-            // worse than an occasional duplicated correction.
-            committed.removeLast()
-        } else if !current.text.isEmpty, !Self.sameStart(start, current.start) {
-            commitCurrent()
-        }
-        if !next.text.isEmpty || current.text.isEmpty { current = next }
-        if endsUtterance { commitCurrent() }
-    }
-
-    private mutating func commitCurrent() {
-        if !current.text.isEmpty { committed.append(current) }
-        current = Utterance(text: "", start: nil)
-    }
-
-    /// Results without timing are treated as revisions of the same utterance.
-    private static func sameStart(_ lhs: TimeInterval?, _ rhs: TimeInterval?) -> Bool {
-        guard let lhs, let rhs else { return true }
-        return abs(lhs - rhs) <= restartThreshold
-    }
-
-    /// True when `next` repeats or continues `committed`. A shorter result
-    /// ("A" after "Another idea.") is the start of a new utterance, never a
-    /// revision, so it must not replace the committed text.
-    /// Compares whole words, so "Nothing else." does not continue "No.".
-    private static func extends(_ next: String, _ committed: String) -> Bool {
-        let next = words(next), committed = words(committed)
-        guard !next.isEmpty, !committed.isEmpty else { return false }
-        return next.starts(with: committed)
-    }
-
-    /// Lowercased runs of letters and digits. Splitting at punctuation as
-    /// well as spaces keeps sentence boundaries in languages written without
-    /// spaces ("你好。世界。" is ["你好", "世界"]).
-    private static func words(_ text: String) -> [String] {
-        text.lowercased()
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
-    }
-}
+typealias InKeyboardTranscriptAccumulator = SpeechTranscriptAccumulator
 
 struct InKeyboardDictationHandlers {
     var onListening: @MainActor () -> Void = {}
@@ -196,7 +116,22 @@ final class InKeyboardDictationSession: InKeyboardDictating {
     private static let finalResultTimeoutWithText: Duration = .seconds(1.5)
 
     private let capture = WebAudioCapture()
-    private let recognizer: SFSpeechRecognizer?
+    private let preferredRecognizer: SFSpeechRecognizer?
+    private let fallbackRecognizer: SFSpeechRecognizer?
+    private var activeAppleRecognizer: SFSpeechRecognizer?
+    private var recognizer: SFSpeechRecognizer? {
+        if let preferred = preferredRecognizer,
+           preferred.supportsOnDeviceRecognition,
+           preferred.isAvailable {
+            return preferred
+        }
+        if let fallback = fallbackRecognizer,
+           fallback.supportsOnDeviceRecognition,
+           fallback.isAvailable {
+            return fallback
+        }
+        return preferredRecognizer ?? fallbackRecognizer
+    }
     private let audioFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: WebAudioCapture.sampleRate,
@@ -230,7 +165,8 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         locale: Locale = .current,
         model: (any InKeyboardModelTranscribing)? = nil
     ) {
-        recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        preferredRecognizer = SFSpeechRecognizer(locale: locale)
+        fallbackRecognizer = locale.identifier == "en-US" ? nil : SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
         self.model = model
         capture.onReady = { [weak self] in
             self?.captureStartFailed = false
@@ -273,10 +209,11 @@ final class InKeyboardDictationSession: InKeyboardDictating {
     func start(handlers: InKeyboardDictationHandlers) -> Bool {
         guard self.handlers == nil, capture.isReady, !captureStartFailed else { return false }
         let usesModel = model?.canTranscribe == true
-        let appleRecognizer = Self.usableAppleRecognizer(recognizer)
+        let appleRecognizer = Self.usableAppleRecognizer(preferred: preferredRecognizer, fallback: fallbackRecognizer)
         guard usesModel || appleRecognizer != nil else { return false }
 
         self.handlers = handlers
+        self.activeAppleRecognizer = appleRecognizer
         transcript = InKeyboardTranscriptAccumulator()
         didStartCapture = false
         modelSamples = usesModel ? [Int16]() : nil
@@ -289,21 +226,8 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         modelSamplesReachedLimit = false
         lastRoomCheckSecond = -1
         generation += 1
-        let generation = generation
         if let appleRecognizer {
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            request.shouldReportPartialResults = true
-            request.requiresOnDeviceRecognition = true
-            request.addsPunctuation = true
-            request.taskHint = .dictation
-            self.request = request
-            task = appleRecognizer.recognitionTask(
-                with: request,
-                resultHandler: Self.makeResultHandler { [weak self] update in
-                    guard let self, self.generation == generation else { return }
-                    self.handleRecognition(update)
-                }
-            )
+            startAppleRecognitionTask(using: appleRecognizer)
         }
         KeyboardDiagnosticsLog.record("inline.engine", [
             "final": usesModel ? (model?.engineIdentifier ?? "model") : Self.engineIdentifier,
@@ -313,12 +237,34 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         return true
     }
 
-    private static func usableAppleRecognizer(_ recognizer: SFSpeechRecognizer?) -> SFSpeechRecognizer? {
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
-              let recognizer,
-              recognizer.supportsOnDeviceRecognition,
-              recognizer.isAvailable else { return nil }
-        return recognizer
+    private func startAppleRecognitionTask(using appleRecognizer: SFSpeechRecognizer) {
+        let generation = generation
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        self.request = request
+        task = appleRecognizer.recognitionTask(
+            with: request,
+            resultHandler: Self.makeResultHandler { [weak self] update in
+                guard let self, self.generation == generation else { return }
+                self.handleRecognition(update)
+            }
+        )
+    }
+
+    private static func usableAppleRecognizer(
+        preferred: SFSpeechRecognizer?,
+        fallback: SFSpeechRecognizer?
+    ) -> SFSpeechRecognizer? {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return nil }
+        for candidate in [preferred, fallback].compactMap({ $0 }) {
+            if candidate.supportsOnDeviceRecognition, candidate.isAvailable {
+                return candidate
+            }
+        }
+        return nil
     }
 
     func finish() {
@@ -504,7 +450,17 @@ final class InKeyboardDictationSession: InKeyboardDictating {
             if isFinal, !feedsPartialsOnly {
                 complete(with: transcript.text, engine: Self.engineIdentifier)
             } else if isFinal {
-                appleSpeechEnded()
+                if !transcript.text.isEmpty { handlers.onPartial(transcript.text) }
+                transcript.commitOpenUtterance()
+                if capture.isCapturing, let activeAppleRecognizer {
+                    // Restart Apple Speech seamlessly so live typing keeps streaming after pauses.
+                    task?.cancel()
+                    task = nil
+                    request = nil
+                    startAppleRecognitionTask(using: activeAppleRecognizer)
+                } else {
+                    appleSpeechEnded()
+                }
             } else {
                 handlers.onPartial(transcript.text)
             }
@@ -557,6 +513,7 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         task?.cancel()
         task = nil
         request = nil
+        activeAppleRecognizer = nil
         transcript = InKeyboardTranscriptAccumulator()
         if capture.isCapturing { capture.stop() }
     }

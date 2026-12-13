@@ -92,6 +92,8 @@ struct LiveTypingSession: Sendable {
     /// This field showed no marked words, took them as plain text, or wrote its own text back over them. Stays true
     /// after the dictation ends, so the keyboard can remember the field and skip live typing there next time.
     private(set) var fieldCannotTakeLiveWords = false
+    /// Why `fieldCannotTakeLiveWords` was set, preserved even after `phase` transitions to `.finished`.
+    private(set) var fieldFailureReason: LiveTypingOff?
     private var previousMarked = ""
     /// Words the user deleted while dictating. Partials are cumulative, so later ones still hold those words: the
     /// edit keeps what the user left and how many words of the stream it has already used up.
@@ -112,7 +114,7 @@ struct LiveTypingSession: Sendable {
     private static let maxWordDrift = 2
     /// How far from its old position a word in a revised partial may sit and still be the deleted one.
     private static let deletedWordWindow = 2
-    private let base: LiveTypingSnapshot
+    private var base: LiveTypingSnapshot
     private let chunkThreshold: Int
     /// What the field reported once the first words were marked; marking the same words again must not change it.
     private var afterFirstWrite = ""
@@ -275,11 +277,20 @@ struct LiveTypingSession: Sendable {
     /// The field reported a change (or the timeout fired, `forced`). `settled` is false right after a write, while
     /// the proxy may still be showing the previous text.
     mutating func observed(_ snapshot: LiveTypingSnapshot, forced: Bool, settled: Bool) -> [LiveTypingCommand] {
+        adoptDocumentIfNeeded(snapshot)
         switch phase {
         case .probingAppearance: return observeAppearance(snapshot, forced: forced)
         case .probingReplace: return observeReplacement(snapshot, forced: forced)
         case .live: return settled ? observeAttachment(snapshot) : []
         default: return []
+        }
+    }
+
+    /// A host can omit `documentIdentifier` early in keyboard startup and report it once the first write lands.
+    /// Adopting that first non-nil ID avoids rejecting live typing with `notAtCursor` on startup.
+    private mutating func adoptDocumentIfNeeded(_ snapshot: LiveTypingSnapshot) {
+        if base.documentID == nil, let id = snapshot.documentID {
+            base.documentID = id
         }
     }
 
@@ -318,6 +329,7 @@ struct LiveTypingSession: Sendable {
         if seen.count > first.count, seen.hasPrefix(first), seen.hasSuffix(doubled) {
             phase = .stripOnly(.appended)
             fieldCannotTakeLiveWords = true
+            fieldFailureReason = .appended
             return [.deleteBackward(marked.count * 2), .log(event: "live_typing.unsupported", reason: "appended")]
         }
         if !isAtCursor(snapshot) { return unsupported(.notAtCursor) }
@@ -327,7 +339,10 @@ struct LiveTypingSession: Sendable {
     private mutating func unsupported(_ reason: LiveTypingOff) -> [LiveTypingCommand] {
         phase = .stripOnly(reason)
         // The words never showed up in this field. A moved cursor is no verdict on the field, so it stays out.
-        if reason == .noChange { fieldCannotTakeLiveWords = true }
+        if reason == .noChange {
+            fieldCannotTakeLiveWords = true
+            fieldFailureReason = .noChange
+        }
         marked = ""
         held = nil
         return [.clearMarked, .log(event: "live_typing.unsupported", reason: reason.rawValue)]
@@ -360,6 +375,7 @@ struct LiveTypingSession: Sendable {
         if LiveTypingText.folded(snapshot.before) == LiveTypingText.folded(base.before) { committed = "" }
         phase = .stripOnly(.hostRewrote)
         fieldCannotTakeLiveWords = true
+        fieldFailureReason = .hostRewrote
         marked = ""
         held = nil
         return [.clearMarked, .log(event: "live_typing.detached", reason: LiveTypingKept.textChanged.rawValue)]
@@ -394,6 +410,7 @@ struct LiveTypingSession: Sendable {
 
     /// The user cancelled: the field goes back to how it was.
     mutating func cancel(snapshot: LiveTypingSnapshot) -> [LiveTypingCommand] {
+        adoptDocumentIfNeeded(snapshot)
         defer {
             phase = .cancelled
             marked = ""
@@ -433,6 +450,7 @@ struct LiveTypingSession: Sendable {
     // MARK: The final text
 
     mutating func final(_ text: String, snapshot: LiveTypingSnapshot) -> LiveTypingFinal {
+        adoptDocumentIfNeeded(snapshot)
         var leading: [LiveTypingCommand] = []
         if isProbing {
             // The probe is out of time: decide with what the field shows now.

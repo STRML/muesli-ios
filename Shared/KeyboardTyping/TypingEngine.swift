@@ -85,6 +85,9 @@ final class TypingEngine {
     /// Where autocorrect declines that happen here (a proxy that disagrees, a field that forbids it) are noted.
     var diagnostics: TypingAutocorrectDiagnostics?
 
+    /// Maximum gap between two space taps to convert the trailing space into `". "`.
+    static let doubleSpacePeriodWindow: TimeInterval = 0.50
+
     private var machine = TypingShiftMachine()
     private var hasAppliedTraits = false
     private var suggestionsSuspended = false
@@ -95,6 +98,14 @@ final class TypingEngine {
     /// exactly this, so text Muesli inserted (a dictation), text pasted, a word the cursor was merely placed
     /// after, and a keystroke the proxy has not shown yet are never corrected.
     private var typedWord = ""
+    /// The host's `contextBefore` right before the first letter of `typedWord` was typed, so delayed host echoes
+    /// from earlier keystrokes during fast typing never wipe `typedWord`.
+    private var typedWordStartContext: String?
+    /// How many characters of `typedWord` the host has already echoed back.
+    private var typedWordSyncedLength = 0
+    /// Timestamp and eligibility of the last single space tap, for the double-space period shortcut.
+    private var lastSpaceAt: TimeInterval?
+    private var canDoubleSpacePeriod = false
     private var lastAutocapKey: AutocapKey?
     private var knownDocumentID: UUID?
     private var hasReadDocumentIdentity = false
@@ -212,7 +223,8 @@ final class TypingEngine {
     func noteExternalInsertion() {
         pendingUndo = nil
         completedWord = nil
-        typedWord = ""
+        resetTypedWord()
+        clearDoubleSpacePeriod()
         refresh()
     }
 
@@ -221,12 +233,20 @@ final class TypingEngine {
     func type(_ text: String) {
         pendingUndo = nil
         completedWord = nil
+        clearDoubleSpacePeriod()
         if let character = text.first, text.count == 1, TypingWordExtractor.endsWord(character) {
             rememberCompletedWord(boundary: text)
             completeWord(boundary: .punctuation(text))
-            typedWord = ""
+            resetTypedWord()
+        } else if text.count == 1 {
+            if typedWord.isEmpty, !state.traits.isSecure {
+                // Reuse the last observed host context so starting a word costs zero extra proxy reads.
+                typedWordStartContext = lastRefreshKey?.before ?? ""
+                typedWordSyncedLength = 0
+            }
+            typedWord += text
         } else {
-            typedWord = text.count == 1 ? typedWord + text : ""
+            resetTypedWord()
         }
         document.insert(text)
         machine.didInsertCharacter()
@@ -234,26 +254,54 @@ final class TypingEngine {
     }
 
     func tapSpace() {
+        let timestamp = now()
+        if shouldInsertDoubleSpacePeriod(at: timestamp) {
+            pendingUndo = nil
+            completedWord = nil
+            resetTypedWord()
+            clearDoubleSpacePeriod()
+            document.deleteBackward()
+            document.insert(". ")
+            machine.didInsertCharacter()
+            refresh()
+            return
+        }
         pendingUndo = nil
         rememberCompletedWord(boundary: " ")
         completeWord(boundary: .space)
-        typedWord = ""
+        let eligibleForPeriod = !state.traits.isSecure
+            && state.traits.variant == .standard
+            && !suggestionsSuspended
+            && (document.selectedText ?? "").isEmpty
+            && Self.characterAllowsDoubleSpacePeriod(
+                before: document.contextBefore,
+                fallbackWord: typedWord
+            )
+        resetTypedWord()
         document.insert(" ")
         machine.didInsertCharacter()
+        if eligibleForPeriod {
+            canDoubleSpacePeriod = true
+            lastSpaceAt = timestamp
+        } else {
+            clearDoubleSpacePeriod()
+        }
         refresh()
     }
 
     func tapReturn() {
         pendingUndo = nil
+        clearDoubleSpacePeriod()
         rememberCompletedWord(boundary: "\n")
         completeWord(boundary: .returnKey)
-        typedWord = ""
+        resetTypedWord()
         document.insert("\n")
         machine.didInsertCharacter()
         refresh()
     }
 
     func tapBackspace() {
+        clearDoubleSpacePeriod()
         let hasSelection = !(document.selectedText ?? "").isEmpty
         if let undo = pendingUndo, !hasSelection, isUndoLive(undo) {
             restore(undo)
@@ -262,7 +310,13 @@ final class TypingEngine {
         }
         pendingUndo = nil
         completedWord = nil
-        if hasSelection { typedWord = "" } else if !typedWord.isEmpty { typedWord.removeLast() }
+        if hasSelection {
+            resetTypedWord()
+        } else if !typedWord.isEmpty {
+            typedWord.removeLast()
+            typedWordSyncedLength = min(typedWordSyncedLength, typedWord.count)
+            if typedWord.isEmpty { typedWordStartContext = nil }
+        }
         // Always forwarded, even when the context looks empty: some hosts never show their text to a keyboard.
         document.deleteBackward()
         refresh()
@@ -276,6 +330,7 @@ final class TypingEngine {
 
     func switchPage(_ page: TypingPage) {
         pendingUndo = nil
+        clearDoubleSpacePeriod()
         state.page = page
         lastAutocapKey = nil
         refresh()
@@ -312,7 +367,8 @@ final class TypingEngine {
         }
         pendingUndo = nil
         completedWord = nil
-        typedWord = ""
+        resetTypedWord()
+        clearDoubleSpacePeriod()
         apply(plan)
         refresh()
         return true
@@ -337,7 +393,8 @@ final class TypingEngine {
         }
         undoContextAfter = document.contextAfter ?? ""
         completedWord = nil
-        typedWord = ""
+        resetTypedWord()
+        clearDoubleSpacePeriod()
         apply(plan)
         pendingUndo = plan.undo
         onCorrectionApplied?()
@@ -365,10 +422,56 @@ final class TypingEngine {
         pendingUndo = nil
         // The user insisted on the word as typed; the strip does not argue.
         completedWord = nil
-        typedWord = ""
+        resetTypedWord()
+        clearDoubleSpacePeriod()
         for _ in 0..<undo.insertedText.count { document.deleteBackward() }
         document.insert(undo.replacedText)
         completionHandler?.replacementWasRejected(undo)
+    }
+
+    private func resetTypedWord() {
+        typedWord = ""
+        typedWordStartContext = nil
+        typedWordSyncedLength = 0
+    }
+
+    private func clearDoubleSpacePeriod() {
+        canDoubleSpacePeriod = false
+        lastSpaceAt = nil
+    }
+
+    private static let periodEligibleClosers: Set<Character> = [
+        ")", "]", "}", "\"", "'", "\u{201D}", "\u{2019}", "\u{00BB}"
+    ]
+
+    private static func isPeriodEligibleCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || periodEligibleClosers.contains(character)
+    }
+
+    private static func characterAllowsDoubleSpacePeriod(before: String?, fallbackWord: String) -> Bool {
+        if let last = before?.last {
+            return isPeriodEligibleCharacter(last)
+        }
+        if let last = fallbackWord.last {
+            return isPeriodEligibleCharacter(last)
+        }
+        return false
+    }
+
+    private func shouldInsertDoubleSpacePeriod(at timestamp: TimeInterval) -> Bool {
+        guard canDoubleSpacePeriod,
+              let last = lastSpaceAt,
+              timestamp - last <= Self.doubleSpacePeriodWindow,
+              !state.traits.isSecure,
+              state.traits.variant == .standard,
+              !suggestionsSuspended,
+              (document.selectedText ?? "").isEmpty,
+              let before = document.contextBefore,
+              before.hasSuffix(" "),
+              before.count >= 2
+        else { return false }
+        let preceding = before[before.index(before.endIndex, offsetBy: -2)]
+        return Self.isPeriodEligibleCharacter(preceding)
     }
 
     /// The correction is still the last thing in the document, with the same text after the cursor. Anything
@@ -388,20 +491,49 @@ final class TypingEngine {
     private func syncWithHost(_ context: HostContext?) {
         guard let context else {
             // A secure field is never read.
-            typedWord = ""
+            resetTypedWord()
+            clearDoubleSpacePeriod()
             completedWord = nil
             pendingUndo = nil
             return
         }
-        if case .partial(let word) = TypingWordExtractor.word(before: context.before, after: context.after),
-           word == TypingWordExtractor.withoutLeadingJoiners(typedWord) {
-            // Still agrees with what was typed.
+        let expected = TypingWordExtractor.withoutLeadingJoiners(typedWord)
+        let currentWord = TypingWordExtractor.word(before: context.before, after: context.after)
+        if case .partial(let word) = currentWord {
+            if word == expected {
+                typedWordSyncedLength = expected.count
+            } else if !expected.isEmpty,
+                      expected.hasPrefix(word),
+                      word.count >= typedWordSyncedLength,
+                      contextMatchesTypedWordPrefix(before: context.before, prefix: word) {
+                // Delayed cross-process host echo catching up to fast keystrokes: keep `typedWord`.
+                typedWordSyncedLength = word.count
+            } else {
+                resetTypedWord()
+            }
+        } else if !expected.isEmpty,
+                  case .none = currentWord,
+                  typedWordSyncedLength == 0,
+                  let start = typedWordStartContext,
+                  (context.before ?? "") == start {
+            // Delayed echo from just before the first letter of this word arrived: keep `typedWord`.
         } else {
-            typedWord = ""
+            resetTypedWord()
+        }
+        if canDoubleSpacePeriod, context.before?.hasSuffix(" ") != true {
+            clearDoubleSpacePeriod()
         }
         if let undo = pendingUndo, !isUndoLive(undo, before: context.before, after: context.after) {
             pendingUndo = nil
         }
+    }
+
+    private func contextMatchesTypedWordPrefix(before: String?, prefix: String) -> Bool {
+        guard let start = typedWordStartContext else { return true }
+        let rawBefore = before ?? ""
+        guard rawBefore.count >= prefix.count else { return false }
+        let leading = String(rawBefore.dropLast(prefix.count))
+        return leading == start
     }
 
     private func apply(_ plan: TypingEditPlan) {
@@ -537,7 +669,8 @@ final class TypingEngine {
             suggestionSource.documentDidChange()
             pendingUndo = nil
             completedWord = nil
-            typedWord = ""
+            resetTypedWord()
+            clearDoubleSpacePeriod()
             lastAutocapKey = nil
             noteTraitsGate(state.traits)
         }

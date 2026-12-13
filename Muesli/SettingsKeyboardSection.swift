@@ -47,7 +47,7 @@ extension SettingsView {
                 SettingsToggleRow(
                     icon: "text.cursor",
                     title: "Live typing",
-                    detail: "Your words appear in the text field as you speak and are replaced by the final text when you stop. Off: they show only in the keyboard's strip and the text is inserted once. Needs a live model (see Models). Needs Allow Full Access to follow this switch; without it, live typing stays on.",
+                    detail: "Your words appear in the text field as you speak and are replaced by the final text when you stop. Off: they show only in the keyboard's strip and the text is inserted once. Streams with your live model or on-device Apple Speech. Needs Allow Full Access to follow this switch; without it, live typing stays on.",
                     isOn: keyboardLiveTypingBinding
                 )
                 typingSwitchNote(.liveTyping)

@@ -138,6 +138,16 @@ final class TypingSuggestionBuilderTests: XCTestCase {
         XCTAssertEqual(texts(builder.suggestions(forPartial: "HEL")), ["HELP"])
     }
 
+    func testGuessesFollowTheCaseTheUserIsTypingAndSurfaceContractions() {
+        let builder = builder()
+        checker.misspelled = ["Reciev"]
+        checker.guessTable["Reciev"] = ["receive"]
+        XCTAssertEqual(texts(builder.suggestions(forPartial: "Reciev")), ["Reciev", "Receive"])
+
+        XCTAssertEqual(texts(builder.suggestions(forPartial: "dont")), ["don't"])
+        XCTAssertEqual(texts(builder.suggestions(forPartial: "definatly")), ["definitely"])
+    }
+
     // G6
     func testACheckerWithNothingToSayGivesAnEmptyStrip() {
         let builder = builder()

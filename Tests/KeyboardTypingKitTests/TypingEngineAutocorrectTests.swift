@@ -25,6 +25,7 @@ final class TypingEngineAutocorrectTests: XCTestCase {
     private var source = FakeSuggestionSource()
     private var checker = FakeSpellChecker()
     private var enabled = true
+    private var clock = 0.0
     private var corrector: TypingAutocorrector!
     private var engine: TypingEngine!
 
@@ -33,10 +34,11 @@ final class TypingEngineAutocorrectTests: XCTestCase {
         source = FakeSuggestionSource()
         checker = FakeSpellChecker()
         enabled = true
+        clock = 0
         checker.misspelled = ["teh", "adn", "recieve", "wich", "Teh"]
         checker.guessTable = ["teh": ["the"], "adn": ["and"], "recieve": ["receive"], "wich": ["which"], "Teh": ["the"]]
         checker.listGuessesAsUsed()
-        engine = TypingEngine(document: document, suggestionSource: source, now: { 0 })
+        engine = TypingEngine(document: document, suggestionSource: source, now: { [unowned self] in self.clock })
         corrector = TypingAutocorrector(
             checker: { [unowned self] in self.checker },
             languageCandidates: { ["en-US"] },
@@ -134,9 +136,19 @@ final class TypingEngineAutocorrectTests: XCTestCase {
     func testTypingASpaceMakesBackspaceOrdinary() {
         typeWord("teh")
         engine.tapSpace()
+        clock += TypingEngine.doubleSpacePeriodWindow + 0.1
         engine.tapSpace()
         engine.tapBackspace()
         XCTAssertEqual(document.before, "the ")
+    }
+
+    func testDoubleSpaceRightAfterAutocorrectInsertsAPeriod() {
+        typeWord("teh")
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "the. ")
+        XCTAssertEqual(engine.state.shift, .once)
     }
 
     // E8

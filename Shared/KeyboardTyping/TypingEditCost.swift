@@ -16,6 +16,8 @@ struct TypingEditWeights: Sendable, Equatable {
     var deletion = 1.4
     /// ... and it repeats the letter beside it ("thhe").
     var doubledDeletion = 0.8
+    /// ... or it sits next to the preceding or following key on the keyboard ("tghis", "kniow").
+    var neighborDeletion = 1.0
     /// Added to any edit that touches the first letter: people rarely misspell how a word starts.
     var firstLetter = 0.4
 }
@@ -63,7 +65,17 @@ enum TypingEditCost {
         func deletionCost(_ i: Int) -> Double {
             let letter = s[i - 1]
             let repeats = (i > 1 && s[i - 2] == letter) || (i < s.count && s[i] == letter)
-            return (repeats ? weights.doubledDeletion : weights.deletion) + (i == 1 ? weights.firstLetter : 0)
+            let isInteriorNeighbor = i > 1 && i < s.count
+                && (TypingKeyAdjacency.areNeighbours(letter, s[i - 2]) || TypingKeyAdjacency.areNeighbours(letter, s[i]))
+            let base: Double
+            if repeats {
+                base = weights.doubledDeletion
+            } else if isInteriorNeighbor {
+                base = weights.neighborDeletion
+            } else {
+                base = weights.deletion
+            }
+            return base + (i == 1 ? weights.firstLetter : 0)
         }
 
         /// The candidate letter `t[j - 1]` was never typed.

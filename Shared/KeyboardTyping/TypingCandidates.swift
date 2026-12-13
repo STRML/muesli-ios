@@ -48,12 +48,35 @@ struct TypingCandidatePool {
                   !excluded.contains(lowered), isWord(lowered) else { continue }
             note(lowered, guessPosition: position)
         }
+        // Cold UITextChecker instances can omit adjacent transpositions; probe only confirmed used words.
+        var completions: [String: [String]] = [:]
+        func cachedCompletions(for prefix: String) -> [String] {
+            if let existing = completions[prefix] { return existing }
+            let fetched = checker.completions(forPartial: prefix, language: language).map { $0.lowercased() }
+            completions[prefix] = fetched
+            return fetched
+        }
+        if (3...TypingTokenContext.maximumWordLength).contains(word.count), word.allSatisfy(\.isLetter) {
+            let letters = Array(word)
+            for index in 0..<(letters.count - 1) where letters[index] != letters[index + 1] {
+                var swapped = letters
+                swapped.swapAt(index, index + 1)
+                let candidate = String(swapped)
+                guard !seen.contains(candidate), !excluded.contains(candidate), isWord(candidate) else { continue }
+                let prefixLen = min(candidate.count, max(1, min(2, options.usageDepth)))
+                let prefix = String(candidate.prefix(prefixLen))
+                let prefix1 = String(candidate.prefix(1))
+                guard cachedCompletions(for: prefix1).contains(candidate)
+                        || (prefixLen > 1 && cachedCompletions(for: prefix).contains(candidate))
+                else { continue }
+                note(candidate, guessPosition: given.count)
+            }
+        }
         let ranked = order.sorted {
             TypingEditCost.between(word, $0, weights: options.weights) < TypingEditCost.between(word, $1, weights: options.weights)
         }
         let probed = Set(ranked.prefix(options.usageLimit))
         // Candidates for one typo mostly share their first letters, so they share most of these lookups.
-        var completions: [String: [String]] = [:]
         return order.map { candidate in
             TypingCandidate(
                 word: candidate, guessPosition: guessPositions[candidate],

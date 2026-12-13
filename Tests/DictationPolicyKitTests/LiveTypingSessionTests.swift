@@ -938,4 +938,20 @@ final class LiveTypingSessionTests: XCTestCase {
         let failures = (0..<500).compactMap { backspaceFuzzFailure(seed: UInt64($0), unmatched: true) }
         XCTAssertEqual(failures.count, 0, "\(failures.count) of 500 failed, first: \(failures.prefix(5))")
     }
+
+    func testLateDocumentIDIsAdoptedDuringProbeInsteadOfFailingNotAtCursor() {
+        let h = Harness { $0.documentID = nil }
+        XCTAssertNil(h.base.documentID)
+        h.partial("hello")
+        let lateID = UUID()
+        h.host.documentID = lateID
+        h.settle()
+        XCTAssertEqual(h.session.phase, .live)
+        XCTAssertEqual(h.session.documentID, lateID)
+
+        // Switching to a different field after adopting the ID still detaches.
+        h.host.documentID = UUID()
+        h.settle()
+        XCTAssertEqual(h.session.phase, .kept(.fieldChanged))
+    }
 }

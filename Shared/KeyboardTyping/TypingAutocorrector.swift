@@ -100,6 +100,10 @@ final class TypingAutocorrector: TypingWordCompletionHandling {
         if let fixed = TypingContractions.correction(for: word, strict: boundary.isStrict) {
             return plan(replacing: word, with: fixed, boundary: boundary)
         }
+        let startsSentence = TypingTokenContext.startsSentence(word: word, contextBefore: event.contextBefore)
+        if let fixed = TypingCommonTypos.correction(for: word, strict: boundary.isStrict, startsSentence: startsSentence) {
+            return plan(replacing: word, with: fixed, boundary: boundary)
+        }
         guard let fixed = spellCorrection(for: word, language: language, event: event, boundary: boundary) else { return nil }
         return plan(replacing: word, with: fixed, boundary: boundary)
     }

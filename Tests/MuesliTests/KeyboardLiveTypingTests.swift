@@ -730,4 +730,82 @@ final class KeyboardLiveTypingTests: XCTestCase {
         XCTAssertEqual(snapshot.after, "")
         XCTAssertEqual(snapshot.documentID, UUID(uuidString: "00000000-0000-0000-0000-000000000042"))
     }
+
+    func testATransientNoChangeTimeoutDoesNotPermanentlyBlacklistTheField() throws {
+        try make(before: "Hi ", behavior: .ignoresMarked)
+        try d.startRecording()
+        try d.hear("first", settle: false)
+        d.settleHost(seconds: 0.6)
+        XCTAssertEqual(phase, .stripOnly(.noChange))
+        try d.stopAndTranscribe()
+        try d.finish("First.")
+
+        // Second dictation on the same document still probes when the host starts answering.
+        d.host.model.behavior = .full
+        try d.startRecording()
+        try d.hear("second")
+        XCTAssertEqual(phase, .live)
+        XCTAssertEqual(d.document, "Hi First.second")
+    }
+
+    func testTwoConsecutiveNoChangeTimeoutsBlacklistTheField() throws {
+        try make(before: "Hi ", behavior: .ignoresMarked)
+        for spoken in ["first", "second"] {
+            try d.startRecording()
+            try d.hear(spoken, settle: false)
+            d.settleHost(seconds: 0.6)
+            XCTAssertEqual(phase, .stripOnly(.noChange))
+            try d.stopAndTranscribe()
+            try d.finish(spoken.capitalized + ".")
+        }
+        try d.startRecording()
+        try d.hear("third")
+        XCTAssertEqual(phase, .stripOnly(.settingOff))
+    }
+
+    func testRepeatingProbePollsCatchALateHostResponseBeforeTimeout() throws {
+        try make(before: "Hi ")
+        d.host.model.lags = true
+        d.host.model.flush()
+        try d.startRecording()
+        try d.hear("hello", settle: false)
+        XCTAssertEqual(phase, .probingAppearance)
+        // First two polls see stale proxy; host catches up before probeTimeout.
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .probingAppearance)
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .probingAppearance)
+        d.host.model.flush()
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .probingReplace)
+        d.host.model.flush()
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .live)
+        XCTAssertEqual(d.document, "Hi hello")
+    }
+
+    func testObservableIsLiveTypingToFieldMirrorsLiveTyperState() throws {
+        try make(before: "Hi ")
+        XCTAssertFalse(d.controller.isLiveTypingToField)
+        try d.startRecording()
+        try d.hear("hello")
+        XCTAssertTrue(d.controller.isLiveTypingToField)
+        try d.stopAndTranscribe()
+        try d.finish("Hello.")
+        XCTAssertFalse(d.controller.isLiveTypingToField)
+    }
+
+    func testDeferredLiveTypingSkipsProbingDuringPrePresentationRefresh() throws {
+        try make(before: "Hi ")
+        d.controller.defersLiveTyping = true
+        try d.startRecording()
+        try d.hear("hello", settle: false)
+        XCTAssertNil(phase, "pre-presentation refresh must not probe the proxy")
+        XCTAssertEqual(d.document, "Hi ")
+
+        d.controller.defersLiveTyping = false
+        try d.hear("hello world")
+        XCTAssertEqual(phase, .live)
+        XCTAssertEqual(d.document, "Hi hello world")
+    }
 }

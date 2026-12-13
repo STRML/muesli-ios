@@ -260,7 +260,7 @@ Every update replaces the whole marked range (no diffing); the cursor goes at th
   the end of `documentContextBeforeInput` (compared ignoring case, smart punctuation and
   non-breaking spaces) with `documentContextAfterInput` unchanged, then the same words are marked
   again and the context must not grow. The proxy is an out-of-process snapshot, so the probe
-  advances immediately on `textDidChange` or polls at 25 ms up to 0.25 s; proven fields skip the
+  advances immediately on `textDidChange` or polls every 40 ms up to 0.50 s; proven fields skip the
   probe on later dictations. A host that fails is cleared with `setMarkedText("")` and
   `unmarkText()` (never `deleteBackward`, which would eat the user's own text on a host that
   ignored the marking) and the dictation falls back to strip-only with

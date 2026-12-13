@@ -296,4 +296,22 @@ final class TypingAutocorrectorTests: XCTestCase {
         corrector.setLexicon([])
         XCTAssertNotNil(plan("teh"))
     }
+
+    func testColdCheckerStillFixesCommonAdjacentTranspositions() {
+        checker.misspelled.insert("wrok")
+        checker.guessTable["wrok"] = []
+        checker.completionTable["w"] = ["work", "with", "what"]
+        XCTAssertEqual(plan("wrok")?.insertText, "work")
+    }
+
+    func testCommonTyposAndMissingSpacePairsAreFixedSafely() {
+        XCTAssertEqual(plan("definatly")?.insertText, "definitely")
+        XCTAssertEqual(plan("dosent")?.insertText, "doesn't")
+        XCTAssertEqual(plan("alot")?.insertText, "a lot")
+        XCTAssertEqual(plan("inthe")?.insertText, "in the")
+        XCTAssertEqual(plan("Alot", before: "Alot")?.insertText, "A lot")
+        XCTAssertNil(plan("Alot", before: "I met Alot"), "mid-sentence capital stays untouched")
+        XCTAssertNil(plan("ALOT"))
+        XCTAssertNil(plan("inthe", .punctuation(".")), "strict boundary never splits host-like tokens")
+    }
 }

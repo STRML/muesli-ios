@@ -39,6 +39,52 @@ final class LivePreviewEnginePolicyTests: XCTestCase {
         XCTAssertFalse(choose(downloaded: false).streams)
     }
 
+    func testAppleSpeechFallbackStreamsWhenDedicatedPreviewModelIsMissing() {
+        let choice = LivePreviewEnginePolicy.choose(
+            selectedModelStreams: false,
+            isKeyboardDictation: true,
+            startsAsNotepad: false,
+            previewModelDownloaded: false,
+            appleSpeechAvailable: true
+        )
+        XCTAssertEqual(choice, .appleSpeech)
+        XCTAssertTrue(choice.streams)
+    }
+
+    func testDedicatedPreviewModelWinsOverAppleSpeechWhenDownloaded() {
+        let choice = LivePreviewEnginePolicy.choose(
+            selectedModelStreams: false,
+            isKeyboardDictation: true,
+            startsAsNotepad: false,
+            previewModelDownloaded: true,
+            appleSpeechAvailable: true
+        )
+        XCTAssertEqual(choice, .dedicated)
+    }
+
+    func testNonKeyboardAndNotepadNeverUseAppleSpeechFallback() {
+        XCTAssertEqual(
+            LivePreviewEnginePolicy.choose(
+                selectedModelStreams: false,
+                isKeyboardDictation: false,
+                startsAsNotepad: false,
+                previewModelDownloaded: false,
+                appleSpeechAvailable: true
+            ),
+            .off(.notKeyboard)
+        )
+        XCTAssertEqual(
+            LivePreviewEnginePolicy.choose(
+                selectedModelStreams: false,
+                isKeyboardDictation: true,
+                startsAsNotepad: true,
+                previewModelDownloaded: false,
+                appleSpeechAvailable: true
+            ),
+            .off(.notepad)
+        )
+    }
+
     // Row: Action Button and in-app dictation have no strip, so they never pay for a second model.
     func testNonKeyboardDictationNeverLoadsTheDedicatedEngine() {
         XCTAssertEqual(choose(keyboard: false), .off(.notKeyboard))

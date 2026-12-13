@@ -78,18 +78,22 @@ struct LiveTypingScheduler {
 @MainActor
 final class KeyboardLiveTyper {
     /// How long a marked write may take to show in the proxy's context before the host is called unsupported.
-    static let probeTimeout: TimeInterval = 0.25
+    static let probeTimeout: TimeInterval = 0.50
     /// How soon after a write the keyboard looks again, and how old a write must be before a mismatch counts: the
     /// proxy is an out-of-process snapshot and can still show the text from before the write.
-    static let settleDelay: TimeInterval = 0.12
-    /// How often the probe looks while it waits for the host to answer: two polls, 50 ms, in an unknown field.
-    static let probePoll: TimeInterval = 0.025
+    static let settleDelay: TimeInterval = 0.18
+    /// How often the probe looks while it waits for the host to answer.
+    static let probePoll: TimeInterval = 0.04
 
     var host: LiveTypingHost?
     var isEnabled = true
+    /// Called whenever `isWritingToField` or session phase transitions, so UI state stays reactive.
+    var onStateChange: (@MainActor () -> Void)?
 
     private let scheduler: LiveTypingScheduler
-    private(set) var session: LiveTypingSession?
+    private(set) var session: LiveTypingSession? {
+        didSet { onStateChange?() }
+    }
     private var throttle = LiveTypingThrottle()
     private var lastWriteAt = -TimeInterval.infinity
     private var lastUpdatedAt: Date?
@@ -115,6 +119,10 @@ final class KeyboardLiveTyper {
     /// Per-document verdicts on marked-text support (capped LRU so a long session stays bounded).
     private var documentVerdicts: [UUID: DocumentVerdict] = [:]
     private var documentVerdictOrder: [UUID] = []
+    /// Transient `.noChange` probe timeouts must happen twice before blacklisting a document so a single
+    /// startup/focus IPC hiccup never kills live typing for the rest of the session.
+    private var consecutiveNoChangeCounts: [UUID: Int] = [:]
+    private var recordedFailureRequestID: UUID?
     private static let documentVerdictLimit = 64
 
     // MARK: Streaming words
@@ -177,16 +185,34 @@ final class KeyboardLiveTyper {
         let settled = scheduler.now() - lastWriteAt >= Self.settleDelay
         perform(session?.observed(host.snapshot(), forced: forced, settled: settled) ?? [])
         rememberSessionVerdict()
-        if !forced, session?.phase == .live, !settled { scheduleRecheck() }
+        if !forced, session?.isProbing == true, cancelProbePoll == nil {
+            scheduleNextProbePoll()
+        } else if !forced, session?.phase == .live, !settled {
+            scheduleRecheck()
+        }
     }
 
     /// What the last look at the field proved: that it takes marked words, or that it cannot.
     private func rememberSessionVerdict() {
         guard let session, let documentID = session.documentID else { return }
         if session.fieldCannotTakeLiveWords {
-            recordVerdict(.unsupported, for: documentID)
-        } else if session.phase == .live, documentVerdicts[documentID] != .verified {
-            recordVerdict(.verified, for: documentID)
+            guard recordedFailureRequestID != session.requestID else { return }
+            recordedFailureRequestID = session.requestID
+            if session.fieldFailureReason == .noChange {
+                let count = (consecutiveNoChangeCounts[documentID] ?? 0) + 1
+                consecutiveNoChangeCounts[documentID] = count
+                if count >= 2 {
+                    recordVerdict(.unsupported, for: documentID)
+                }
+            } else {
+                consecutiveNoChangeCounts.removeValue(forKey: documentID)
+                recordVerdict(.unsupported, for: documentID)
+            }
+        } else if session.phase == .live {
+            consecutiveNoChangeCounts.removeValue(forKey: documentID)
+            if documentVerdicts[documentID] != .verified {
+                recordVerdict(.verified, for: documentID)
+            }
         }
     }
 
@@ -199,13 +225,17 @@ final class KeyboardLiveTyper {
         }
     }
 
-    private func scheduleProbeChecks() {
+    private func scheduleNextProbePoll() {
         cancelProbePoll?()
-        cancelProbeTimeout?()
         cancelProbePoll = scheduler.schedule(Self.probePoll) { [weak self] in
             self?.cancelProbePoll = nil
             self?.observe(forced: false)
         }
+    }
+
+    private func scheduleProbeChecks() {
+        scheduleNextProbePoll()
+        cancelProbeTimeout?()
         cancelProbeTimeout = scheduler.schedule(Self.probeTimeout) { [weak self] in
             self?.cancelProbeTimeout = nil
             self?.observe(forced: true)

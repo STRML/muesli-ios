@@ -108,7 +108,7 @@ struct KeyboardDictationStatusView: View {
         if controller.dictationPhase == .transcribing {
             if controller.activeRewrite != nil { return "Applying your edit" }
             // The words are already in the field: only the final pass is left.
-            return controller.liveTyper.isWritingToField ? "Refining…" : "Writing your text"
+            return controller.isLiveTypingToField ? "Refining…" : "Writing your text"
         }
         return controller.dictationPhase == .recording ? "Listening · tap the pill to insert" : "Starting"
     }

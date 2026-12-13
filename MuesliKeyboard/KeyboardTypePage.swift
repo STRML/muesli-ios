@@ -185,15 +185,23 @@ struct KeyboardSuggestionStrip: View {
                         .fill(MuesliTheme.surfaceBorder)
                         .frame(width: 1, height: 22)
                 }
+                let isPrimaryCorrection = isPrimaryAutocorrect(suggestion, at: index)
                 Button {
                     onTap(suggestion)
                 } label: {
                     Text(display(suggestion))
-                        .font(.system(size: 17, weight: isQuoted(suggestion) ? .regular : .medium))
+                        .font(.system(size: 17, weight: isPrimaryCorrection ? .semibold : (isQuoted(suggestion) ? .regular : .medium)))
                         .foregroundStyle(isQuoted(suggestion) ? MuesliTheme.textSecondary : MuesliTheme.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background {
+                            if isPrimaryCorrection {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(MuesliTheme.textPrimary.opacity(0.09))
+                            }
+                        }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                 }
@@ -212,6 +220,13 @@ struct KeyboardSuggestionStrip: View {
     /// What was typed (before a fix, or after one) is shown in quotes, as the system keyboard does.
     private func isQuoted(_ suggestion: TypingSuggestion) -> Bool {
         suggestion.kind == .verbatim || suggestion.kind == .original
+    }
+
+    /// Highlights the active autocorrect target (just like native iOS QuickType's pill) so the user sees
+    /// what Space will accept.
+    private func isPrimaryAutocorrect(_ suggestion: TypingSuggestion, at index: Int) -> Bool {
+        guard suggestion.kind == .correction || suggestion.kind == .lexicon else { return false }
+        return suggestions.firstIndex(where: { $0.kind == .correction || $0.kind == .lexicon }) == index
     }
 }
 
@@ -316,7 +331,8 @@ private struct TypingRecordKeyControl<Label: View>: View {
 /// Delete repeats from the touch-down while the finger stays put.
 private enum KeyboardKeyTouch {
     /// How far the finger may drift from where it landed and still count as a tap, in points.
-    static let slop: CGFloat = 12
+    /// Generous enough that rapid thumb rolling never silently drops letters.
+    static let slop: CGFloat = 28
 }
 
 private struct KeyboardTypeKeyControl<Label: View>: View {

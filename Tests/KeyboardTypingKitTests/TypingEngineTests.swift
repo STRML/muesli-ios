@@ -565,4 +565,119 @@ final class TypingEngineTests: XCTestCase {
         engine.tapShift()
         XCTAssertEqual(seen.last?.shift, .once)
     }
+
+    // MARK: Double-space period
+
+    func testDoubleSpaceAfterAWordInsertsPeriodAndArmsAutoCapitalization() {
+        typeWord("hello")
+        engine.tapSpace()
+        clock += 0.15
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello. ")
+        XCTAssertEqual(engine.state.shift, .once)
+    }
+
+    func testDoubleSpaceAfterClosingParenthesisOrQuoteInsertsPeriod() {
+        typeWord("hello)")
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello). ")
+    }
+
+    func testDoubleSpacePastTheWindowInsertsTwoSpaces() {
+        typeWord("hello")
+        engine.tapSpace()
+        clock += TypingEngine.doubleSpacePeriodWindow + 0.05
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello  ")
+    }
+
+    func testThirdSpaceAfterDoubleSpacePeriodInsertsPlainSpace() {
+        typeWord("hello")
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello.  ")
+    }
+
+    func testDoubleSpaceDoesNotFireAfterPunctuationOrEmptyField() {
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "  ")
+
+        document.before = ""
+        engine.documentDidChange()
+        typeWord("hello.")
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello.  ")
+    }
+
+    func testDoubleSpaceDoesNotFireInSpecialOrSecureFields() {
+        for variant in [TypingKeyboardVariant.url, .email, .numeric] {
+            document.before = ""
+            var traits = TypingTraits()
+            traits.variant = variant
+            engine.apply(traits: traits)
+            typeWord("hello")
+            engine.tapSpace()
+            clock += 0.1
+            engine.tapSpace()
+            XCTAssertEqual(document.before, "hello  ", "\(variant)")
+        }
+
+        document.before = ""
+        var secure = TypingTraits()
+        secure.isSecure = true
+        engine.apply(traits: secure)
+        typeWord("hello")
+        engine.tapSpace()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "hello  ")
+    }
+
+    func testDoubleSpaceCancelledWhenCursorMovesAway() {
+        typeWord("hello")
+        engine.tapSpace()
+        document.before = "other"
+        engine.documentDidChange()
+        clock += 0.1
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "other ")
+    }
+
+    // MARK: Fast-typing host echo resilience
+
+    func testDelayedHostEchoMidWordDoesNotWipeTypedWordForAutocorrect() {
+        let handler = FakeCompletionHandler()
+        handler.plan = TypingEditPlan(
+            deleteCount: 3, insertText: "the", expectedSuffix: "teh",
+            undo: TypingReplacementUndo(replacedText: "teh ", insertedText: "the ", originalWord: "teh")
+        )
+        engine.completionHandler = handler
+        document.before = "say "
+        engine.documentDidChange()
+
+        engine.type("t")
+        engine.type("e")
+        // Host lags behind and echoes just the pre-word context and then "t" while user already typed "te".
+        document.staleBefore = "say "
+        engine.documentDidChange()
+        document.staleBefore = "say t"
+        engine.documentDidChange()
+        engine.type("h")
+        document.staleBefore = "say te"
+        engine.documentDidChange()
+        // Host catches up before Space lands.
+        document.staleBefore = nil
+        engine.tapSpace()
+
+        XCTAssertEqual(document.before, "say the ")
+    }
 }

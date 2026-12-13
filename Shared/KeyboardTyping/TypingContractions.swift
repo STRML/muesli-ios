@@ -2,8 +2,8 @@ import Foundation
 
 /// Words people type without the apostrophe, fixed from an explicit table. It runs before the spell checker
 /// because the checker accepts some of them ("cant" is a word). Words that are also real words and not
-/// obviously a contraction ("ill", "id", "well", "were", "its", "hell", "shell", "wed", "lets", "wont") stay out:
-/// changing them would be wrong more often than right. English only; the caller checks the language.
+/// obviously a contraction ("ill", "id", "well", "were", "its", "hell", "shell", "wed", "lets", "wont", "hes", "shes")
+/// stay out: changing them would be wrong more often than right. English only; the caller checks the language.
 enum TypingContractions {
     static let table: [String: String] = {
         var table: [String: String] = [
@@ -14,8 +14,9 @@ enum TypingContractions {
             "theyre": "they're", "theyve": "they've", "theyll": "they'll", "weve": "we've",
             "thats": "that's", "whats": "what's", "theres": "there's", "heres": "here's", "whos": "who's",
             "couldve": "could've", "shouldve": "should've", "wouldve": "would've", "mightve": "might've",
-            "mustve": "must've", "hows": "how's", "wheres": "where's",
-            "itll": "it'll", "thatll": "that'll", "whatll": "what'll", "theyd": "they'd", "youd": "you'd",
+            "mustve": "must've", "hows": "how's", "wheres": "where's", "whens": "when's", "whys": "why's",
+            "itll": "it'll", "itd": "it'd", "thatll": "that'll", "thatd": "that'd", "thered": "there'd",
+            "whatll": "what'll", "whatd": "what'd", "theyd": "they'd", "youd": "you'd",
             "whod": "who'd", "aint": "ain't", "mustnt": "mustn't", "neednt": "needn't", "yall": "y'all",
             "oclock": "o'clock",
             "i": "I",

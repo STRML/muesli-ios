@@ -116,6 +116,11 @@ final class KeyboardController {
 
     /// Types the streaming words into the host field as marked text while recording, when the host allows it.
     @ObservationIgnored let liveTyper: KeyboardLiveTyper
+    /// Observable mirror of `liveTyper.isWritingToField` so SwiftUI re-renders on probe/fallback transitions.
+    private(set) var isLiveTypingToField = false
+    /// Set by `KeyboardViewController` while presenting before `textDocumentProxy` is settled, so pre-appearance
+    /// refreshes never probe an unready host proxy.
+    @ObservationIgnored var defersLiveTyping = false
     /// Why a delivered result left the field as it was, for the status line.
     private var deliveryNote: String?
 
@@ -224,6 +229,13 @@ final class KeyboardController {
         self.store = resolvedStore
         readinessModel = KeyboardReadinessModel(store: resolvedStore)
         self.setupVerificationStore = setupVerificationStore
+        liveTyper.onStateChange = { [weak self] in
+            guard let self else { return }
+            let writing = self.liveTyper.isWritingToField
+            if self.isLiveTypingToField != writing {
+                self.isLiveTypingToField = writing
+            }
+        }
         typing.document.inserter = { [weak self] in self?.insertTypedText($0) }
         typing.document.backspacer = { [weak self] in self?.deleteTypedBackward() }
         readinessModel.hasFullAccess = { [weak self] in
@@ -261,7 +273,7 @@ final class KeyboardController {
     /// are being typed into the field the field is the preview, and the strip stays out of the way -- for the app
     /// handoff and for in-keyboard capture alike.
     var livePreview: KeyboardLivePreview? {
-        guard (activeRequestID != nil || isInKeyboardCaptureActive), !liveTyper.isWritingToField else { return nil }
+        guard (activeRequestID != nil || isInKeyboardCaptureActive), !isLiveTypingToField else { return nil }
         return KeyboardLivePreview.make(
             isRecording: dictationPhase == .recording,
             isTranscribing: dictationPhase == .transcribing,
@@ -1482,7 +1494,8 @@ final class KeyboardController {
 
     /// Hands a streaming partial to live typing. The final text is never a partial: it arrives as a result.
     private func typeLive(_ transcript: KeyboardLiveTranscript) {
-        guard !transcript.isFinal,
+        guard !defersLiveTyping,
+              !transcript.isFinal,
               !isCancelPending,
               !cancelledRequestIDs.contains(transcript.requestID),
               !insertedRequestIDs.contains(transcript.requestID),
