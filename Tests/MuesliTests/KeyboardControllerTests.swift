@@ -666,8 +666,7 @@ final class KeyboardControllerTests: XCTestCase {
         }
     }
 
-    /// In-keyboard dictation used to show partials in the strip and dump everything at the end. Now the partials
-    /// are marked into the field as they arrive, so the user watches their words appear where they will stay.
+    /// In-keyboard dictation marks partials into the host field as they arrive.
     func testInKeyboardPartialsTypeLiveIntoTheHostField() throws {
         let clock = ManualLiveTypingScheduler()
         let host = FakeProxyHost()

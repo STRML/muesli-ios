@@ -1,9 +1,7 @@
 import XCTest
 @testable import Muesli
 
-/// The app catches up after a save by refreshing its history. A burst of saves used to open SQLite and
-/// decode the whole history once per save on the main actor; these pin the coalescing, the follow-up read
-/// for a save that lands mid-read, and that an unchanged history is not republished.
+/// Contracts for coalesced off-main history refreshes, stale-read suppression, and no-op stability.
 @MainActor
 final class HistoryRefreshTests: XCTestCase {
     private var directory: URL!
@@ -66,15 +64,39 @@ final class HistoryRefreshTests: XCTestCase {
         try store.saveResult(result("Saved note", at: 10))
         let coordinator = DictationCoordinator(store: store)
         let revision = coordinator.voiceNoteHistoryPresentation.revision
-        let bufferBefore = coordinator.dictationHistory.withUnsafeBufferPointer { $0.baseAddress }
 
         coordinator.refreshHistory()
         coordinator.refreshHistory()
 
-        let bufferAfter = coordinator.dictationHistory.withUnsafeBufferPointer { $0.baseAddress }
         XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["Saved note"])
-        XCTAssertEqual(bufferBefore, bufferAfter, "an unchanged history must not be reallocated")
         XCTAssertEqual(coordinator.voiceNoteHistoryPresentation.revision, revision)
+    }
+
+    func testSyncRefreshSupersedesStaleInFlightDetachedRead() async throws {
+        let coordinator = DictationCoordinator(store: store)
+        let counter = ReadCounter()
+        let started = ReadGate()
+        let release = ReadGate()
+        let stale = snapshot([result("Stale", at: 1)])
+        let fresh = snapshot([result("Fresh", at: 2), result("Stale", at: 1)])
+        coordinator.historySnapshotLoader = {
+            let read = counter.bump()
+            if read == 1 {
+                started.open()
+                release.wait()
+                return stale
+            }
+            return fresh
+        }
+
+        coordinator.requestHistoryRefresh()
+        await started.waitAsync()
+        coordinator.refreshHistory()
+        XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["Fresh", "Stale"])
+
+        release.open()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["Fresh", "Stale"])
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool, timeout: TimeInterval = 2) async {

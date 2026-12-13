@@ -178,8 +178,8 @@ What the code does `[code]`:
 ```
 partial -> setMarked(text) -> probe: wait for proxy.before to end with text
         -> setMarked(same) -> probe: before must be unchanged (replace, not append)
-        -> live: setMarked(tail) at most 6 times/s
-        -> every write: recheck after 0.3 s; if !isAttached -> phase = .kept, unmark
+        -> live: setMarked(tail) at most 30 times/s
+        -> every write: recheck after 0.12 s; if !isAttached -> phase = .kept, unmark
 final   -> .kept => outcome .withheld("detached")  (nothing inserted)
 ```
 
@@ -202,7 +202,7 @@ Ranked by how often a user feels it:
 | 5 | Dictated text is not fitted to the field: leading space, capitalization after context | No such logic in the keyboard code (grep for leading-space/capitalize found none; the app side may do it. UNVERIFIED) | Dictation capitalizes by traits and adds spacing | Common when dictating mid-sentence |
 | 6 | No double-space period | `tapSpace` only inserts a space | Setting-driven ". " | Every typing session |
 | 7 | No smart quotes or dashes; traits not read | `TypingTraits` does not read `smartQuotesType` / `smartDashesType` | Honors the traits | Frequent for typed apostrophes and quotes |
-| 8 | Hold-to-delete has no word acceleration | `HoldToRepeat`: 360 ms delay then constant 65 ms | Accelerates, then deletes by word `[F5]` | Whenever clearing text |
+| 8 | Hold-to-delete has no word acceleration | `KeyboardKeyRepeat`: 300 ms delay then constant 55 ms | Accelerates, then deletes by word `[F5]` | Whenever clearing text |
 | 9 | No key click sound | no `UIInputViewAudioFeedback` / `playInputClick` | Clicks if enabled | Users with clicks on |
 | 10 | No space-bar trackpad | no `adjustTextPosition` use in the keyboard | Trackpad | Occasional |
 | 11 | Gray band above keyboard | Surface overscan of 32 pt; height constraint at priority 999; `allowsSelfSizing = false` | System-owned | Visible on iOS 26/27 hosts; out of our control `[F16][F17]` |

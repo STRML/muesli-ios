@@ -77,6 +77,17 @@ final class KeyboardSessionKeeperTests: XCTestCase {
 
         KeyboardSessionKeeper.discardAudioTap(buffer, when: time)
     }
+
+    func testWaitUntilCanAcceptStartCommandReturnsFalseOnTimeout() async {
+        let keeper = KeyboardSessionKeeper()
+        let clock = ContinuousClock()
+        var ready = true
+        let elapsed = await clock.measure {
+            ready = await keeper.waitUntilCanAcceptStartCommand(timeout: 0.05)
+        }
+        XCTAssertFalse(ready)
+        XCTAssertLessThan(elapsed, .seconds(1), "timeout path must exit promptly instead of hanging")
+    }
 }
 
 final class KeyboardSessionKeeperRouteTests: XCTestCase {

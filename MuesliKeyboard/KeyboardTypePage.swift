@@ -317,8 +317,6 @@ private struct TypingRecordKeyControl<Label: View>: View {
 private enum KeyboardKeyTouch {
     /// How far the finger may drift from where it landed and still count as a tap, in points.
     static let slop: CGFloat = 12
-    static let repeatDelay = Duration.milliseconds(360)
-    static let repeatInterval = Duration.milliseconds(65)
 }
 
 private struct KeyboardTypeKeyControl<Label: View>: View {
@@ -361,7 +359,6 @@ private struct KeyboardTypeKeyControl<Label: View>: View {
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { action() }
-            .onAppear { reset() }
             .onDisappear { reset() }
     }
 
@@ -372,13 +369,12 @@ private struct KeyboardTypeKeyControl<Label: View>: View {
 
     /// Delete acts at once, then again after a pause and at a steady rate until release.
     private func startRepeating() {
-        guard repeats else { return }
         action()
         repeatTask = Task { @MainActor in
-            try? await Task.sleep(for: KeyboardKeyTouch.repeatDelay)
+            try? await Task.sleep(for: KeyboardKeyRepeat.delay)
             while !Task.isCancelled {
                 action()
-                try? await Task.sleep(for: KeyboardKeyTouch.repeatInterval)
+                try? await Task.sleep(for: KeyboardKeyRepeat.interval)
             }
         }
     }

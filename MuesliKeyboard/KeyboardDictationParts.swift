@@ -225,6 +225,12 @@ struct KeyboardUndoEditButton: View {
     }
 }
 
+/// Shared hold-to-repeat cadence for delete keys across both keyboard pages.
+enum KeyboardKeyRepeat {
+    static let delay = Duration.milliseconds(300)
+    static let interval = Duration.milliseconds(55)
+}
+
 /// Backspace-style repeat: acts on touch down, then again after a pause and at a steady rate until release.
 private struct HoldToRepeat: ViewModifier {
     let action: () -> Void
@@ -246,10 +252,10 @@ private struct HoldToRepeat: ViewModifier {
         guard repeatTask == nil else { return }
         action()
         repeatTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: KeyboardKeyRepeat.delay)
             while !Task.isCancelled {
                 action()
-                try? await Task.sleep(for: .milliseconds(55))
+                try? await Task.sleep(for: KeyboardKeyRepeat.interval)
             }
         }
     }

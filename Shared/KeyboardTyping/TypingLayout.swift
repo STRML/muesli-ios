@@ -159,14 +159,10 @@ enum TypingLayout {
         let showsGlobe: Bool
     }
 
-    /// The rows a page draws, kept across body passes. The key view asks for them on every keystroke and every
-    /// suggestion update; rebuilding thirty-odd keys with their strings each time is the expensive part.
+    /// The rows a page draws, kept across body passes (key space is finite across page, case, variant, return, globe).
     private final class RowCache: @unchecked Sendable {
-        private static let capacity = 24
-
         private let lock = NSLock()
         private var storage: [CacheKey: [[TypingKey]]] = [:]
-        private var order: [CacheKey] = []
 
         func rows(for key: CacheKey, build: () -> [[TypingKey]]) -> [[TypingKey]] {
             lock.lock()
@@ -181,11 +177,7 @@ enum TypingLayout {
             lock.lock()
             defer { lock.unlock() }
             if let cached = storage[key] { return cached }
-            if order.count >= Self.capacity {
-                storage.removeValue(forKey: order.removeFirst())
-            }
             storage[key] = built
-            order.append(key)
             return built
         }
     }

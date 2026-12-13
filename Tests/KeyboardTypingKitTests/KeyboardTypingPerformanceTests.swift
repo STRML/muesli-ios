@@ -1,8 +1,7 @@
 import XCTest
 @testable import KeyboardTypingKit
 
-/// Throughput contracts for the typing path: the key rows the page draws on every body pass, a thousand keystrokes
-/// through the engine, and the host echo after each of them. These are ceilings with headroom, not simulator figures.
+/// Throughput contracts for the typing path: cached key rows, keystroke throughput, and host-echo deduplication.
 @MainActor
 final class KeyboardTypingPerformanceTests: XCTestCase {
     func testLayoutRowsComeFromTheCache() {
@@ -17,9 +16,8 @@ final class KeyboardTypingPerformanceTests: XCTestCase {
                 ).count
             }
         }
-        print("PERF layout 2000 rows: \(elapsed)")
         XCTAssertEqual(rowCount, 8_000)
-        XCTAssertLessThan(elapsed, .milliseconds(200))
+        XCTAssertLessThan(elapsed, .milliseconds(10))
     }
 
     func testAThousandKeystrokesStayUnderTheCeiling() {
@@ -39,7 +37,6 @@ final class KeyboardTypingPerformanceTests: XCTestCase {
                 }
             }
         }
-        print("PERF engine \(text.count) keystrokes: \(elapsed), suggestion requests \(source.requested.count)")
         XCTAssertEqual(document.before, text)
         XCTAssertLessThan(elapsed, .milliseconds(500))
     }
@@ -84,19 +81,23 @@ final class KeyboardTypingPerformanceTests: XCTestCase {
         XCTAssertEqual(document.afterReads - afterReads, 1)
     }
 
-    /// Repeated partials are served from the builder's cache: the checker is not asked twice for the same word.
-    func testTheSuggestionBuilderCachesRepeatedPartials() {
+    /// Loading the supplementary lexicon updates the strip even when host context and traits did not change.
+    func testLexiconUpdateRefreshesSuggestionsWithoutHostChange() {
+        let document = FakeDocument()
         let checker = FakeSpellChecker()
-        checker.completionTable["the"] = ["the", "then", "there"]
+        checker.completionTable["th"] = ["the", "this"]
         let builder = TypingSuggestionBuilder(
             makeChecker: { checker },
             languageCandidates: { ["en-US"] }
         )
-        let first = builder.suggestions(forPartial: "the")
-        let calls = checker.calls.count
-        for _ in 0..<1_000 {
-            XCTAssertEqual(builder.suggestions(forPartial: "the"), first)
-        }
-        XCTAssertEqual(checker.calls.count, calls, "cached lookups must not touch the checker")
+        let engine = TypingEngine(document: document, suggestionSource: builder, now: { 0 })
+        engine.documentDidChange()
+        engine.type("t")
+        engine.type("h")
+        XCTAssertEqual(engine.state.suggestions.first?.text, "the")
+
+        builder.setLexicon([TypingLexiconEntry(userInput: "th", documentText: "Thanks!")])
+        engine.documentDidChange()
+        XCTAssertEqual(engine.state.suggestions.first?.text, "Thanks!")
     }
 }

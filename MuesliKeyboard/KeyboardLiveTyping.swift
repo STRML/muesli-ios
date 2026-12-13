@@ -107,13 +107,15 @@ final class KeyboardLiveTyper {
     /// The words are being typed into the field itself, so a second copy of them in the strip is redundant.
     var isWritingToField: Bool { session?.writesToHost == true }
 
-    /// Fields whose host wrote its own text back over our marked words. Later dictations there use the strip from
-    /// the start instead of typing words that vanish.
-    private var rewritingDocuments: Set<UUID> = []
-    /// Fields that took marked words and showed them. Later dictations type from the first partial with no probe.
-    /// Most recently proven last, and capped so a long session cannot grow it without bound.
-    private var verifiedDocuments: [UUID] = []
-    private static let verifiedDocumentLimit = 64
+    private enum DocumentVerdict {
+        case verified
+        case unsupported
+    }
+
+    /// Per-document verdicts on marked-text support (capped LRU so a long session stays bounded).
+    private var documentVerdicts: [UUID: DocumentVerdict] = [:]
+    private var documentVerdictOrder: [UUID] = []
+    private static let documentVerdictLimit = 64
 
     // MARK: Streaming words
 
@@ -125,13 +127,14 @@ final class KeyboardLiveTyper {
             lastUpdatedAt = nil
             let base = host.snapshot()
             let documentID = base.documentID
+            let verdict = documentID.flatMap { documentVerdicts[$0] }
             session = LiveTypingSession(
                 requestID: requestID,
                 base: base,
-                isEnabled: isEnabled && !(documentID.map(rewritingDocuments.contains) ?? false),
+                isEnabled: isEnabled && verdict != .unsupported,
                 hasHost: true,
                 isRewrite: isRewrite,
-                skipProbe: documentID.map { verifiedDocuments.contains($0) } ?? false
+                skipProbe: verdict == .verified
             )
         }
         // An older update must never overwrite a newer one.
@@ -181,10 +184,9 @@ final class KeyboardLiveTyper {
     private func rememberSessionVerdict() {
         guard let session, let documentID = session.documentID else { return }
         if session.fieldCannotTakeLiveWords {
-            rewritingDocuments.insert(documentID)
-            verifiedDocuments.removeAll { $0 == documentID }
-        } else if session.phase == .live, verifiedDocuments.last != documentID {
-            rememberVerified(documentID)
+            recordVerdict(.unsupported, for: documentID)
+        } else if session.phase == .live, documentVerdicts[documentID] != .verified {
+            recordVerdict(.verified, for: documentID)
         }
     }
 
@@ -266,10 +268,13 @@ final class KeyboardLiveTyper {
         lastUpdatedAt = nil
     }
 
-    private func rememberVerified(_ documentID: UUID) {
-        verifiedDocuments.removeAll { $0 == documentID }
-        verifiedDocuments.append(documentID)
-        if verifiedDocuments.count > Self.verifiedDocumentLimit { verifiedDocuments.removeFirst() }
+    private func recordVerdict(_ verdict: DocumentVerdict, for documentID: UUID) {
+        documentVerdicts[documentID] = verdict
+        documentVerdictOrder.removeAll { $0 == documentID }
+        documentVerdictOrder.append(documentID)
+        if documentVerdictOrder.count > Self.documentVerdictLimit {
+            documentVerdicts.removeValue(forKey: documentVerdictOrder.removeFirst())
+        }
     }
 
     /// Cancels every timer and forgets the throttled text, so nothing more is written for the session.

@@ -21,20 +21,10 @@ enum MuesliHaptics {
         [light, medium, rigid, soft].forEach { $0.prepare() }
     }
 
-    /// A letter, space or delete.
-    static func keyTap() {
-        impact(light, intensity: 0.55)
-    }
-
-    /// Shift, a page switch or return.
-    static func keyModifier() {
-        impact(medium, intensity: 0.65)
-    }
-
     static func play(_ feedback: KeyFeedback) {
         switch feedback {
-        case .tap: keyTap()
-        case .modifier: keyModifier()
+        case .tap: impact(light, intensity: 0.55)
+        case .modifier: impact(medium, intensity: 0.65)
         }
     }
 

@@ -22,9 +22,7 @@ struct SharedStoreHistorySnapshot: Sendable, Equatable {
     let transcripts: [Transcript]
 }
 
-/// Everything the keyboard reads on a refresh, from one SQLite connection and one transaction. The keyboard used
-/// to open the database once per value (eight to ten opens per refresh, each with its own pragmas) and deserialize
-/// the whole history to read its newest row.
+/// Everything the keyboard reads on a refresh, from one SQLite open and one read-only transaction.
 struct KeyboardRefreshSnapshot: Sendable, Equatable {
     var appReadiness: AppReadinessRecord?
     var modelCatalog: KeyboardTranscriptionModelCatalog?
@@ -49,8 +47,7 @@ struct SharedStore: Sendable {
     /// request always names the process working on it. The keyboard's store has none and carries the stored owner
     /// forward instead.
     private let bootID: UUID?
-    /// Resolved once per store: every database call used to hit `FileManager` (and, with an override URL, create the
-    /// directory) before opening SQLite.
+    /// Cached once per store so database calls reuse the resolved App Group container URL.
     private let containerURLCache = ResolvedContainerURL()
 
     init(
@@ -264,8 +261,7 @@ struct SharedStore: Sendable {
         try database().value(KeyboardLiveTranscript.self, key: .keyboardLiveTranscript)
     }
 
-    /// Everything the keyboard shows, from one SQLite open and one transaction. Replaces eight to ten separate
-    /// opens per refresh, and reads the newest history row with `LIMIT 1` instead of decoding all of it.
+    /// Everything the keyboard shows, from one SQLite open and read-only transaction (`LIMIT 1` newest row).
     func keyboardRefreshSnapshot() throws -> KeyboardRefreshSnapshot {
         try database().keyboardRefreshSnapshot()
     }
@@ -1218,7 +1214,13 @@ private struct SharedStoreDatabase {
                let id = snapshot.handoffState.requestID,
                !snapshot.pendingDeliveries.contains(where: { $0.requestID == id }) {
                 snapshot.pendingDeliveries = try transaction(db: db) {
-                    try enqueueKeyboardDelivery(for: id, db: db)
+                    // Re-check inside the write transaction so a concurrent cancel cannot be upgraded.
+                    let latestValues = try keyValuePayloads([.keyboardHandoffState], db: db)
+                    let latestHandoff = try latestValues[SharedStoreKey.keyboardHandoffState.rawValue]
+                        .map { try decoder.decode(KeyboardHandoffState.self, from: $0) } ?? .idle
+                    if latestHandoff.phase == .resultReady, latestHandoff.requestID == id {
+                        try enqueueKeyboardDelivery(for: id, db: db)
+                    }
                     return try queuedKeyboardDeliveries(db: db)
                 }
             }

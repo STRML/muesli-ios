@@ -370,8 +370,7 @@ final class InKeyboardDictationSession: InKeyboardDictating {
                 }
             } else {
                 data.withUnsafeBytes { raw in
-                    guard let base = raw.bindMemory(to: Int16.self).baseAddress else { return }
-                    modelSamples?.append(contentsOf: UnsafeBufferPointer(start: base, count: Int(frames)))
+                    modelSamples?.append(contentsOf: raw.bindMemory(to: Int16.self))
                 }
             }
         }

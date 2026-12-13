@@ -150,6 +150,7 @@ final class TypingEngine {
         let hasSelection: Bool?
         let suggestionsSuspended: Bool
         let documentIdentifier: UUID?
+        let sourceGeneration: UInt64
     }
 
     private var lastRefreshKey: RefreshKey?
@@ -186,6 +187,7 @@ final class TypingEngine {
 
     /// The host's text or selection changed (the user moved the cursor, a dictation was inserted, a paste).
     func documentDidChange() {
+        lastRefreshKey = nil
         noteDocumentIdentity()
         let context = readHostContext()
         syncWithHost(context)
@@ -501,7 +503,8 @@ final class TypingEngine {
             before: host.before, after: host.after, page: state.page, traits: traits,
             shift: machine.state, pendingUndo: pendingUndo, completedWord: completedWord,
             hasSelection: hasSelection, suggestionsSuspended: suggestionsSuspended,
-            documentIdentifier: knownDocumentID
+            documentIdentifier: knownDocumentID,
+            sourceGeneration: suggestionSource.sourceGeneration
         )
         // The host echoes the context it already gave us after a keystroke; the strip is current already.
         guard key != lastRefreshKey else { return }

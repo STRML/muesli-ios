@@ -911,11 +911,9 @@ final class KeyboardController {
                 switch event {
                 case .runtimeStatusChanged:
                     self.refreshRuntimeStatus()
-                case .modelCatalogChanged:
-                    self.refreshModelCatalog()
                 case .liveTranscriptChanged:
                     self.refreshLiveTranscript()
-                case .handoffStatusChanged, .resultChanged, .ownershipChanged:
+                case .modelCatalogChanged, .handoffStatusChanged, .resultChanged, .ownershipChanged:
                     self.refreshLatestDictation()
                 case .typingSettingsChanged:
                     self.loadTypingSettings()
@@ -1133,14 +1131,6 @@ final class KeyboardController {
                 statusText = catalog.canSelectModels ? "Model unchanged" : "Finish recording to switch"
             }
         }
-    }
-
-    private func refreshModelCatalog() {
-        guard let catalog = try? store.keyboardModelCatalog() else { return }
-        applyModelCatalog(
-            catalog,
-            selectionRequest: pendingModelRawValue == nil ? nil : try? store.keyboardModelSelectionRequest()
-        )
     }
 
     private func refreshRuntimeStatus() {
@@ -1834,7 +1824,7 @@ final class KeyboardController {
     private func deliver(_ result: DictationResult) -> Bool {
         guard let rewrite = result.rewrite else {
             lastRewrite = nil
-            deliverDictation(result)
+            deliveryNote = deliverFinalText(result.text, requestID: result.requestID)
             return true
         }
         let current = textContextProvider?() ?? KeyboardTextContext()
@@ -1858,7 +1848,6 @@ final class KeyboardController {
 
     /// A dictation's text: replaces the words typed live in place (with a soft haptic), or inserts at the cursor.
     /// Returns a delivery note when final insertion was withheld.
-    @discardableResult
     private func deliverFinalText(_ text: String, requestID: UUID) -> String? {
         switch liveTyper.final(text, requestID: requestID) {
         case .replacedInPlace:
@@ -1873,10 +1862,6 @@ final class KeyboardController {
             KeyboardDiagnosticsLog.record("live_typing.final_withheld", ["reason": reason.rawValue])
             return Self.keptWordsMessage
         }
-    }
-
-    private func deliverDictation(_ result: DictationResult) {
-        deliveryNote = deliverFinalText(result.text, requestID: result.requestID)
     }
 
     /// Text Muesli writes itself (a transcript, a rewrite, an Undo edit): never autocorrected, and a pending

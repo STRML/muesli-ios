@@ -315,14 +315,13 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         return value
     }
 
-    /// Waits for the engine to accept a start command instead of polling for it: a hot-mic start
-    /// command used to wait up to 50 ms past the moment the engine was ready.
+    /// Waits until the engine accepts a start command or `timeout` elapses.
     func waitUntilCanAcceptStartCommand(timeout: TimeInterval = 1.5) async -> Bool {
         if canAcceptStartCommand { return true }
         let becameReady = await withTaskGroup(of: Bool.self) { group in
             group.addTask { [self] in
                 await awaitReadinessSignal()
-                return true
+                return canAcceptStartCommand
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(timeout))
@@ -336,23 +335,25 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
     }
 
     private func awaitReadinessSignal() async {
-        while !canAcceptStartCommand {
-            await withCheckedContinuation { continuation in
-                readinessLock.lock()
-                if canAcceptStartCommand {
+        while !canAcceptStartCommand, !Task.isCancelled {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    readinessLock.lock()
+                    if canAcceptStartCommand || Task.isCancelled {
+                        readinessLock.unlock()
+                        continuation.resume()
+                        return
+                    }
+                    readinessWaiters.append(continuation)
                     readinessLock.unlock()
-                    continuation.resume()
-                    return
                 }
-                readinessWaiters.append(continuation)
-                readinessLock.unlock()
+            } onCancel: { [self] in
+                signalReadiness()
             }
         }
     }
 
-    /// Only a ready engine is news. A stop leaves the waiter to its timeout, as polling did.
     private func signalReadiness() {
-        guard canAcceptStartCommand else { return }
         readinessLock.lock()
         let waiters = readinessWaiters
         readinessWaiters.removeAll()

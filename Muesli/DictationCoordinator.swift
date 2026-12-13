@@ -136,6 +136,7 @@ final class DictationCoordinator {
     @ObservationIgnored private var historyPresentationPublicationIsSuspended = false
     @ObservationIgnored private var historyRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var historyRefreshRequests = 0
+    @ObservationIgnored private var historySnapshotGeneration: UInt64 = 0
     /// Replaceable in tests, like `syncKeyboardModels`.
     @ObservationIgnored var historySnapshotLoader: @Sendable () throws -> SharedStoreHistorySnapshot
     @ObservationIgnored private var lastPublishedKeyboardModelCatalog: KeyboardTranscriptionModelCatalog?
@@ -2992,13 +2993,14 @@ final class DictationCoordinator {
         }
     }
 
-    /// Reads the whole history now and publishes it. Startup and the pull-to-refresh gesture need the
-    /// arrays up to date when this returns; everything that saves and then wants the screen to catch up
-    /// uses `requestHistoryRefresh()` so a burst of saves costs one read.
+    /// Reads the whole history now and publishes it, superseding any in-flight deferred read.
     func refreshHistory() {
         #if DEBUG
         guard !Self.shouldConfigureForUITestingFromLaunchArguments() else { return }
         #endif
+        historySnapshotGeneration &+= 1
+        historyRefreshTask?.cancel()
+        historyRefreshTask = nil
         do {
             applyHistorySnapshot(try historySnapshotLoader())
         } catch {
@@ -3006,8 +3008,7 @@ final class DictationCoordinator {
         }
     }
 
-    /// Coalesces the refreshes that follow saves and syncs into one read off the main actor. A save
-    /// sequence used to open SQLite and decode the entire history once per save, on the main thread.
+    /// Coalesces save-triggered refreshes into one detached read off the main actor.
     func requestHistoryRefresh() {
         #if DEBUG
         guard !Self.shouldConfigureForUITestingFromLaunchArguments() else { return }
@@ -3017,18 +3018,21 @@ final class DictationCoordinator {
         let load = historySnapshotLoader
         historyRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Requests that arrived before the read began are covered by it; only a save that
-            // lands after it starts can leave the snapshot stale.
             let requestedAt = self.historyRefreshRequests
+            let generation = self.historySnapshotGeneration
             let result = await Task.detached(priority: .userInitiated) { () -> Result<SharedStoreHistorySnapshot, Error> in
                 do { return .success(try load()) } catch { return .failure(error) }
             }.value
+            guard !Task.isCancelled else { return }
             self.historyRefreshTask = nil
-            switch result {
-            case .success(let snapshot):
-                self.applyHistorySnapshot(snapshot)
-            case .failure(let error):
-                self.statusText = error.localizedDescription
+            // Drop any snapshot whose read started before a synchronous refresh or new meeting lifecycle.
+            if self.historySnapshotGeneration == generation {
+                switch result {
+                case .success(let snapshot):
+                    self.applyHistorySnapshot(snapshot)
+                case .failure(let error):
+                    self.statusText = error.localizedDescription
+                }
             }
             if self.historyRefreshRequests != requestedAt {
                 self.requestHistoryRefresh()
@@ -6870,6 +6874,7 @@ final class DictationCoordinator {
             return nil
         }
         activeSession = session
+        historySnapshotGeneration &+= 1
         if !recordingSessions.contains(where: { $0.id == session.id }) {
             recordingSessions.insert(session, at: 0)
         }

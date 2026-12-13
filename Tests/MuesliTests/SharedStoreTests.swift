@@ -2516,8 +2516,7 @@ final class SharedStoreTests: XCTestCase {
         }
     }
 
-    /// The keyboard's refresh used to open SQLite once per value (and decode the whole history to read its newest
-    /// row). One snapshot read must beat those separate reads by a wide margin, and stay in single-digit
+    /// One snapshot read must beat separate per-key opens by a wide margin and stay in single-digit
     /// milliseconds even with 500 rows of history.
     func testKeyboardRefreshSnapshotIsFasterThanSeparateReads() throws {
         let directory = try makeTemporaryDirectory()

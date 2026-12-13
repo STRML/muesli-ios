@@ -254,13 +254,14 @@ Every update replaces the whole marked range (no diffing); the cursor goes at th
 (Shared/DictationPolicy); `KeyboardLiveTyper` performs it on the main actor, and
 `ProxyLiveTypingHost` is the proxy adapter.
 
-- Updates are coalesced to about six writes a second (`LiveTypingThrottle`); only the newest
+- Updates are coalesced to at most 30 writes a second (`LiveTypingThrottle`); only the newest
   text is written, in order, and only when it changed. Empty partials never erase the words.
-- A capability probe runs on the first words: the proxy must show them at the end of
-  `documentContextBeforeInput` (compared ignoring case, smart punctuation and non-breaking
-  spaces) with `documentContextAfterInput` unchanged, then the same words are marked again and
-  the context must not grow. The proxy is an out-of-process snapshot, so the probe waits for
-  `textDidChange` or 0.35 s. A host that fails is cleared with `setMarkedText("")` and
+- A capability probe runs on the first words in an unfamiliar field: the proxy must show them at
+  the end of `documentContextBeforeInput` (compared ignoring case, smart punctuation and
+  non-breaking spaces) with `documentContextAfterInput` unchanged, then the same words are marked
+  again and the context must not grow. The proxy is an out-of-process snapshot, so the probe
+  advances immediately on `textDidChange` or polls at 25 ms up to 0.25 s; proven fields skip the
+  probe on later dictations. A host that fails is cleared with `setMarkedText("")` and
   `unmarkText()` (never `deleteBackward`, which would eat the user's own text on a host that
   ignored the marking) and the dictation falls back to strip-only with
   `live_typing.unsupported reason=...` in the diagnostics log.
