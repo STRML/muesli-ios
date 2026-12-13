@@ -14,11 +14,24 @@ final class KeyboardViewController: UIInputViewController {
     private var appearanceGuard = MuesliKeyboardAppearanceGuard()
     private var stableGeometryFrameCount = 0
     private var launchSnapshotWidth: CGFloat = 0
+    private var launchSnapshotSignature: LaunchSnapshotSignature?
     private var launchGeometryDisplayLink: CADisplayLink?
     private var launchFallbackWorkItem: DispatchWorkItem?
 
+    /// What the launch snapshot paints. A repeated presentation of the same keyboard can reuse the image while
+    /// these hold; drawing a `UIImage` costs more than the few frames the snapshot hides.
+    private struct LaunchSnapshotSignature: Equatable {
+        let width: CGFloat
+        let surface: TypingSurface
+        let page: TypingPage
+        let uppercase: Bool
+        let showsGlobe: Bool
+        let layout: KeyboardLayout
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        MuesliHaptics.prepare()
 
         // The Record key is this keyboard's dictation. UIKit documents that setting this disables the system
         // dictation key under the keyboard, which when started here runs against ours and leaves both stuck.
@@ -183,7 +196,13 @@ final class KeyboardViewController: UIInputViewController {
         stableGeometryFrameCount = 0
         view.setNeedsUpdateConstraints()
         inputView?.setNeedsUpdateConstraints()
-        startLaunchGeometryGate()
+        // A keyboard that is already at its settled height (a repeat presentation of the same instance) shows its
+        // live surface now instead of waiting two display-link frames for the geometry it already has.
+        if launchGeometryIsSettled() {
+            activateKeyboardRuntimeIfNeeded()
+        } else {
+            startLaunchGeometryGate()
+        }
     }
 
     override func updateViewConstraints() {
@@ -209,6 +228,12 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+
+        // The first layout can already hold the settled envelope: reveal now instead of waiting for two frames.
+        if isKeyboardPresented, !hasActivatedKeyboardRuntime, launchGeometryIsSettled() {
+            activateKeyboardRuntimeIfNeeded()
+            return
+        }
 
         let laidOutWidth = view.bounds.width
         guard isKeyboardPresented,
@@ -301,7 +326,9 @@ private extension KeyboardViewController {
             self?.activateKeyboardRuntimeIfNeeded()
         }
         launchFallbackWorkItem = fallback
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: fallback)
+        // A host that never settles must not freeze the keyboard: reveal after a quarter second rather than three
+        // quarters.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: fallback)
     }
 
     func stopLaunchGeometryGate() {
@@ -312,17 +339,21 @@ private extension KeyboardViewController {
         stableGeometryFrameCount = 0
     }
 
-    @objc
-    func evaluateLaunchGeometry() {
+    /// The input view and the layer on screen both hold the settled height. The presentation layer is what iOS is
+    /// showing while it negotiates the host's transient full-screen and intermediate regions.
+    func launchGeometryIsSettled() -> Bool {
         let targetHeight = KeyboardRootView.preferredHeight
         let modelHeight = inputView?.bounds.height ?? view.bounds.height
+        guard abs(modelHeight - targetHeight) <= Self.settledHeightTolerance else { return false }
         let presentationHeight = inputView?.layer.presentation()?.bounds.height
             ?? view.layer.presentation()?.bounds.height
-            ?? modelHeight
-        let modelIsSettled = abs(modelHeight - targetHeight) <= Self.settledHeightTolerance
-        let presentationIsSettled = abs(presentationHeight - targetHeight) <= Self.settledHeightTolerance
+        guard let presentationHeight else { return true }
+        return abs(presentationHeight - targetHeight) <= Self.settledHeightTolerance
+    }
 
-        if modelIsSettled && presentationIsSettled {
+    @objc
+    func evaluateLaunchGeometry() {
+        if launchGeometryIsSettled() {
             stableGeometryFrameCount += 1
         } else {
             stableGeometryFrameCount = 0
@@ -368,6 +399,17 @@ private extension KeyboardViewController {
     func refreshLaunchSnapshot() {
         let width = view.bounds.width
         guard width > 0 else { return }
+        let state = controller.typing.state
+        let signature = LaunchSnapshotSignature(
+            width: width,
+            surface: controller.surface,
+            page: state.page,
+            uppercase: state.isUppercase,
+            showsGlobe: controller.typing.showsGlobe,
+            layout: controller.layout
+        )
+        guard signature != launchSnapshotSignature else { return }
+        launchSnapshotSignature = signature
         launchSnapshotWidth = width
 
         let snapshotHost = UIHostingController(

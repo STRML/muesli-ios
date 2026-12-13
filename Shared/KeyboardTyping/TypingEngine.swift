@@ -79,6 +79,9 @@ final class TypingEngine {
     private var published = TypingState()
     var onChange: (@MainActor (TypingState) -> Void)?
     var completionHandler: TypingWordCompletionHandling?
+    /// A finished word was replaced (autocorrect, a shortcut, or a tapped alternative). The keyboard confirms it
+    /// with a soft haptic; the engine itself stays UIKit-free.
+    var onCorrectionApplied: (@MainActor () -> Void)?
     /// Where autocorrect declines that happen here (a proxy that disagrees, a field that forbids it) are noted.
     var diagnostics: TypingAutocorrectDiagnostics?
 
@@ -94,6 +97,7 @@ final class TypingEngine {
     private var typedWord = ""
     private var lastAutocapKey: AutocapKey?
     private var knownDocumentID: UUID?
+    private var hasReadDocumentIdentity = false
     private struct NotedGate: Equatable {
         let traits: TypingTraits
         let documentIdentifier: UUID?
@@ -126,6 +130,30 @@ final class TypingEngine {
         let documentIdentifier: UUID?
     }
 
+    /// The host's text around the cursor, read once per host update and shared by the sync and the refresh.
+    private struct HostContext {
+        let before: String?
+        let after: String?
+    }
+
+    /// Everything a refresh reads. The host echoes the same traits and context after a keystroke it already
+    /// delivered; with this key the second refresh publishes nothing and asks the suggestion source nothing.
+    private struct RefreshKey: Equatable {
+        let before: String?
+        let after: String?
+        let page: TypingPage
+        let traits: TypingTraits
+        let shift: TypingShiftState
+        let pendingUndo: TypingReplacementUndo?
+        let completedWord: CompletedWord?
+        /// Only read while a finished word's alternatives are in play; a selection silences them.
+        let hasSelection: Bool?
+        let suggestionsSuspended: Bool
+        let documentIdentifier: UUID?
+    }
+
+    private var lastRefreshKey: RefreshKey?
+
     init(
         document: TypingDocument,
         suggestionSource: TypingSuggestionSource,
@@ -150,14 +178,24 @@ final class TypingEngine {
             lastAutocapKey = nil
             noteTraitsGate(traits)
         }
-        syncWithHost()
-        refresh()
+        noteDocumentIdentity()
+        let context = readHostContext()
+        syncWithHost(context)
+        refresh(context)
     }
 
     /// The host's text or selection changed (the user moved the cursor, a dictation was inserted, a paste).
     func documentDidChange() {
-        syncWithHost()
-        refresh()
+        noteDocumentIdentity()
+        let context = readHostContext()
+        syncWithHost(context)
+        refresh(context)
+    }
+
+    /// Nil in a secure field, where the engine must not read the host at all.
+    private func readHostContext() -> HostContext? {
+        guard !state.traits.isSecure else { return nil }
+        return HostContext(before: document.contextBefore, after: document.contextAfter)
     }
 
     /// While a dictation owns the strip, no suggestion is computed or tappable.
@@ -300,6 +338,7 @@ final class TypingEngine {
         typedWord = ""
         apply(plan)
         pendingUndo = plan.undo
+        onCorrectionApplied?()
         refresh()
         return true
     }
@@ -334,27 +373,33 @@ final class TypingEngine {
     /// else (the cursor moved, the host changed the text, the proxy has not caught up) retires the undo, which
     /// errs on the side of a plain backspace.
     private func isUndoLive(_ undo: TypingReplacementUndo) -> Bool {
-        guard document.contextBefore?.hasSuffix(undo.insertedText) == true else { return false }
-        return (document.contextAfter ?? "") == undoContextAfter
+        isUndoLive(undo, before: document.contextBefore, after: document.contextAfter)
+    }
+
+    private func isUndoLive(_ undo: TypingReplacementUndo, before: String?, after: String?) -> Bool {
+        guard before?.hasSuffix(undo.insertedText) == true else { return false }
+        return (after ?? "") == undoContextAfter
     }
 
     /// Called when the host reports a change. The shadow of what was typed has to agree with the proxy, and a
-    /// pending undo has to still be where it was.
-    private func syncWithHost() {
-        guard !state.traits.isSecure else {
+    /// pending undo has to still be where it was. The context was read once and is shared with the refresh.
+    private func syncWithHost(_ context: HostContext?) {
+        guard let context else {
             // A secure field is never read.
             typedWord = ""
             completedWord = nil
             pendingUndo = nil
             return
         }
-        if case .partial(let word) = TypingWordExtractor.word(before: document.contextBefore, after: document.contextAfter),
+        if case .partial(let word) = TypingWordExtractor.word(before: context.before, after: context.after),
            word == TypingWordExtractor.withoutLeadingJoiners(typedWord) {
             // Still agrees with what was typed.
         } else {
             typedWord = ""
         }
-        if let undo = pendingUndo, !isUndoLive(undo) { pendingUndo = nil }
+        if let undo = pendingUndo, !isUndoLive(undo, before: context.before, after: context.after) {
+            pendingUndo = nil
+        }
     }
 
     private func apply(_ plan: TypingEditPlan) {
@@ -383,6 +428,7 @@ final class TypingEngine {
         undoContextAfter = after ?? ""
         apply(plan)
         pendingUndo = plan.undo
+        if plan.undo != nil { onCorrectionApplied?() }
     }
 
     /// A word was typed here and the proxy does not end with it, so autocorrect cannot act. Nothing typed
@@ -424,8 +470,8 @@ final class TypingEngine {
 
     /// The finished word the cursor is still right after, if the strip may judge it: typed here, the whole token,
     /// and not a name in the middle of a sentence.
-    private func completedWordBeforeCursor(before: String?) -> CompletedWord? {
-        guard let completed = completedWord, (document.selectedText ?? "").isEmpty,
+    private func completedWordBeforeCursor(before: String?, hasSelection: Bool) -> CompletedWord? {
+        guard let completed = completedWord, !hasSelection,
               let before, before.hasSuffix(completed.text)
         else { return nil }
         let wordEnd = String(before.dropLast(completed.boundary.count))
@@ -435,18 +481,31 @@ final class TypingEngine {
         return completed
     }
 
-    private func refresh() {
+    private func refresh(_ context: HostContext? = nil) {
+        // A keyboard can type before its first host update; learn the document once so the first real field change
+        // is recognized as one.
+        if !hasReadDocumentIdentity { noteDocumentIdentity() }
         let traits = state.traits
-        noteDocumentIdentity()
         guard !traits.isSecure else {
             // A secure field is never read. iOS shows the system keyboard there; this only guards late traits.
             snapshot = nil
+            lastRefreshKey = nil
             publish(suggestions: [], isReturnEnabled: true)
             return
         }
 
-        let before = document.contextBefore
-        updateAutocapitalization(before: before)
+        let host = context ?? HostContext(before: document.contextBefore, after: document.contextAfter)
+        updateAutocapitalization(before: host.before)
+        let hasSelection = completedWord.map { _ in !(document.selectedText ?? "").isEmpty }
+        let key = RefreshKey(
+            before: host.before, after: host.after, page: state.page, traits: traits,
+            shift: machine.state, pendingUndo: pendingUndo, completedWord: completedWord,
+            hasSelection: hasSelection, suggestionsSuspended: suggestionsSuspended,
+            documentIdentifier: knownDocumentID
+        )
+        // The host echoes the context it already gave us after a keystroke; the strip is current already.
+        guard key != lastRefreshKey else { return }
+        lastRefreshKey = key
 
         var suggestions: [TypingSuggestion] = []
         snapshot = nil
@@ -454,21 +513,22 @@ final class TypingEngine {
             // Right after a correction there is no partial word; the strip offers the original, in quotes.
             suggestions = [TypingSuggestion(text: undo.originalWord, kind: .original)]
         } else if traits.allowsSuggestions, !suggestionsSuspended {
-            let word = TypingWordExtractor.word(before: before, after: document.contextAfter)
+            let word = TypingWordExtractor.word(before: host.before, after: host.after)
             if case .partial(let partial) = word {
                 suggestions = suggestionSource.suggestions(forPartial: partial)
                 snapshot = SuggestionSnapshot(target: .partial(partial), documentIdentifier: document.documentIdentifier)
-            } else if let completed = completedWordBeforeCursor(before: before) {
+            } else if let completed = completedWordBeforeCursor(before: host.before, hasSelection: hasSelection == true) {
                 suggestions = suggestionSource.corrections(forCompletedWord: completed.word)
                 if !suggestions.isEmpty {
                     snapshot = SuggestionSnapshot(target: .completed(completed), documentIdentifier: document.documentIdentifier)
                 }
             }
         }
-        publish(suggestions: suggestions, isReturnEnabled: returnIsEnabled(before: before))
+        publish(suggestions: suggestions, isReturnEnabled: returnIsEnabled(before: host.before, after: host.after))
     }
 
     private func noteDocumentIdentity() {
+        hasReadDocumentIdentity = true
         let identifier = document.documentIdentifier
         if let known = knownDocumentID, known != identifier {
             suggestionSource.documentDidChange()
@@ -492,10 +552,10 @@ final class TypingEngine {
         machine.autoCapitalize(TypingAutocapitalizationPolicy.capitalizesNext(mode: mode, before: before))
     }
 
-    private func returnIsEnabled(before: String?) -> Bool {
+    private func returnIsEnabled(before: String?, after: String?) -> Bool {
         guard state.traits.enablesReturnKeyAutomatically else { return true }
         if let before, !before.isEmpty { return true }
-        return !(document.contextAfter ?? "").isEmpty
+        return !(after ?? "").isEmpty
     }
 
     private func publish(suggestions: [TypingSuggestion], isReturnEnabled: Bool) {

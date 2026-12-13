@@ -1,6 +1,6 @@
 import Foundation
 
-enum TypingPage: Sendable, Equatable {
+enum TypingPage: Sendable, Equatable, Hashable {
     case letters
     case numbers
     case symbols
@@ -54,6 +54,25 @@ enum TypingLayout {
     private static let punctuationRow = [".", ",", "?", "!", "'"]
 
     static func rows(
+        page: TypingPage,
+        uppercase: Bool,
+        traits: TypingTraits,
+        showsGlobe: Bool
+    ) -> [[TypingKey]] {
+        cache.rows(
+            for: CacheKey(
+                page: page,
+                uppercase: uppercase,
+                variant: traits.variant,
+                returnKey: traits.returnKey,
+                showsGlobe: showsGlobe
+            )
+        ) {
+            buildRows(page: page, uppercase: uppercase, traits: traits, showsGlobe: showsGlobe)
+        }
+    }
+
+    private static func buildRows(
         page: TypingPage,
         uppercase: Bool,
         traits: TypingTraits,
@@ -129,4 +148,47 @@ enum TypingLayout {
         let space = TypingKey(id: "space", action: .space, label: "space", weight: rowWeight - fixed)
         return row + [space] + extraKeys + [returnKey]
     }
+
+    /// Everything the rows depend on. Traits carry far more than the layout reads, so the key names only the parts
+    /// that change it: two fields that differ in appearance or autocapitalization still share their rows.
+    private struct CacheKey: Hashable {
+        let page: TypingPage
+        let uppercase: Bool
+        let variant: TypingKeyboardVariant
+        let returnKey: TypingReturnKey
+        let showsGlobe: Bool
+    }
+
+    /// The rows a page draws, kept across body passes. The key view asks for them on every keystroke and every
+    /// suggestion update; rebuilding thirty-odd keys with their strings each time is the expensive part.
+    private final class RowCache: @unchecked Sendable {
+        private static let capacity = 24
+
+        private let lock = NSLock()
+        private var storage: [CacheKey: [[TypingKey]]] = [:]
+        private var order: [CacheKey] = []
+
+        func rows(for key: CacheKey, build: () -> [[TypingKey]]) -> [[TypingKey]] {
+            lock.lock()
+            if let cached = storage[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let built = build()
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = storage[key] { return cached }
+            if order.count >= Self.capacity {
+                storage.removeValue(forKey: order.removeFirst())
+            }
+            storage[key] = built
+            order.append(key)
+            return built
+        }
+    }
+
+    private static let cache = RowCache()
 }

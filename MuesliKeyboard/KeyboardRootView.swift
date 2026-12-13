@@ -254,19 +254,7 @@ struct KeyboardRootView: View {
                 .accessibilityLabel(controller.readinessPresentation.accessibilityLabel)
             case .recording:
                 // Listening is shown by the pill itself: the live level, not a label. Tap it to insert.
-                MuesliInlineWaveformView(
-                    mode: controller.waveformMode,
-                    color: .white,
-                    level: controller.waveformLevel,
-                    style: .monochrome,
-                    barCount: 24,
-                    spacing: 3,
-                    framesPerSecond: 30,
-                    refreshDriver: .inputLevel
-                )
-                .frame(height: 30)
-                .padding(.horizontal, 18)
-                .accessibilityLabel("Listening. Tap to insert")
+                KeyboardListeningPill(controller: controller)
             default:
                 HStack(spacing: 10) {
                     ProgressView().tint(.white)
@@ -414,6 +402,28 @@ struct KeyboardRootView: View {
         default:
             controller.primaryButtonTitle
         }
+    }
+}
+
+/// The listening pill. It reads the metered level itself, so the 20-30 Hz updates invalidate this view and nothing
+/// around it: the key rows and the deck never re-render while the mic is live.
+private struct KeyboardListeningPill: View {
+    let controller: KeyboardController
+
+    var body: some View {
+        MuesliInlineWaveformView(
+            mode: controller.waveformMode,
+            color: .white,
+            level: controller.waveformLevel,
+            style: .monochrome,
+            barCount: 24,
+            spacing: 3,
+            framesPerSecond: 30,
+            refreshDriver: .inputLevel
+        )
+        .frame(height: 30)
+        .padding(.horizontal, 18)
+        .accessibilityLabel("Listening. Tap to insert")
     }
 }
 

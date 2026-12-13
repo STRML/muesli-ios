@@ -24,9 +24,11 @@ final class KeyboardTypingDocument: TypingDocument {
 @MainActor
 private final class TypingLanguageSource {
     var documentLanguage: String?
+    private let preferred = Locale.preferredLanguages
 
     var candidates: [String] {
-        (documentLanguage.map { [$0] } ?? []) + Locale.preferredLanguages
+        guard let documentLanguage else { return preferred }
+        return [documentLanguage] + preferred
     }
 }
 
@@ -95,6 +97,8 @@ final class KeyboardTypingModel {
         engine.completionHandler = autocorrector
         engine.diagnostics = diagnostics
         engine.onChange = { [weak self] in self?.state = $0 }
+        // A correction landing is the one edit worth feeling: a soft tap confirms the word changed under the thumb.
+        engine.onCorrectionApplied = { MuesliHaptics.dictationLiveCorrected() }
         self.engine = engine
         state = engine.state
     }

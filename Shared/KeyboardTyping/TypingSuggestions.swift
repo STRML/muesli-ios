@@ -75,12 +75,30 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
     static let maximumLexiconEntries = 2000
     private static let maximumLexiconSuggestions = 2
 
+    private static let suggestionCacheCapacity = 64
+
+    private struct SuggestionKey: Hashable {
+        let partial: String
+        let language: String?
+    }
+
+    private struct CachedLanguage {
+        let checker: ObjectIdentifier
+        let candidates: [String]
+        let value: String?
+    }
+
     private let makeChecker: () -> TypingSpellChecking
     private let languageCandidates: () -> [String]
     private let limit: Int
     private var checker: TypingSpellChecking?
     private var lexicon: [TypingLexiconEntry] = []
     private var ignoredWords = Set<String>()
+    /// The strip asks for the same partial twice: once for the keystroke, once for the host's echo of it.
+    private var suggestionCache: [SuggestionKey: [TypingSuggestion]] = [:]
+    private var suggestionCacheOrder: [SuggestionKey] = []
+    /// The checker's dictionary for the current language list, kept until either changes.
+    private var cachedLanguage: CachedLanguage?
 
     init(
         makeChecker: @escaping () -> TypingSpellChecking,
@@ -101,10 +119,13 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
             entries.lazy.filter { !$0.userInput.isEmpty && !$0.documentText.isEmpty }
                 .prefix(Self.maximumLexiconEntries)
         )
+        clearSuggestionCache()
     }
 
     func documentDidChange() {
         checker = nil
+        cachedLanguage = nil
+        clearSuggestionCache()
     }
 
     /// Words the user rejected, kept for the session and replayed into every new checker, so the strip stops
@@ -112,6 +133,7 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
     func ignore(_ word: String) {
         ignoredWords.insert(word)
         checker?.ignore(word)
+        clearSuggestionCache()
     }
 
     /// The checker for this document, made on first use. The autocorrector shares it with the strip.
@@ -119,9 +141,29 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
 
     func suggestions(forPartial partial: String) -> [TypingSuggestion] {
         guard !partial.isEmpty else { return [] }
+        let language = resolvedLanguage()
+        let key = SuggestionKey(partial: partial, language: language)
+        if let cached = suggestionCache[key] { return cached }
         var result = lexiconSuggestions(for: partial)
-        result += checkerSuggestions(for: partial)
-        return Array(deduplicated(result, partial: partial).prefix(limit))
+        result += checkerSuggestions(for: partial, language: language)
+        let suggestions = Array(deduplicated(result, partial: partial).prefix(limit))
+        store(suggestions, for: key)
+        return suggestions
+    }
+
+    private func store(_ suggestions: [TypingSuggestion], for key: SuggestionKey) {
+        if suggestionCache[key] == nil {
+            if suggestionCacheOrder.count >= Self.suggestionCacheCapacity {
+                suggestionCache.removeValue(forKey: suggestionCacheOrder.removeFirst())
+            }
+            suggestionCacheOrder.append(key)
+        }
+        suggestionCache[key] = suggestions
+    }
+
+    private func clearSuggestionCache() {
+        suggestionCache.removeAll(keepingCapacity: true)
+        suggestionCacheOrder.removeAll(keepingCapacity: true)
     }
 
     /// Guesses for a word the user just finished, only when the checker thinks it is misspelled, with the
@@ -158,8 +200,8 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
         }
     }
 
-    private func checkerSuggestions(for partial: String) -> [TypingSuggestion] {
-        guard let language = resolvedLanguage() else { return [] }
+    private func checkerSuggestions(for partial: String, language: String?) -> [TypingSuggestion] {
+        guard let language else { return [] }
         let checker = resolvedChecker()
         let completions = checker.completions(forPartial: partial, language: language)
             .map { TypingSuggestion(text: matchCase($0, to: partial), kind: .completion) }
@@ -171,11 +213,19 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
             + guesses.prefix(1) + completions.prefix(1) + guesses.dropFirst() + completions.dropFirst()
     }
 
-    /// The checker's dictionary for the first language the keyboard can use, or nil when it has none. Asks an
-    /// existing checker first, so a keyboard that never shows a word never makes one.
+    /// The checker's dictionary for the first language the keyboard can use, or nil when it has none. The answer is
+    /// kept until the checker or the host's language list changes.
     private func resolvedLanguage() -> String? {
-        let available = checker?.availableLanguages ?? resolvedChecker().availableLanguages
-        return TypingLanguageResolver.resolve(candidates: languageCandidates(), available: available)
+        let checker = resolvedChecker()
+        let candidates = languageCandidates()
+        if let cached = cachedLanguage,
+           cached.checker == ObjectIdentifier(checker),
+           cached.candidates == candidates {
+            return cached.value
+        }
+        let value = TypingLanguageResolver.resolve(candidates: candidates, available: checker.availableLanguages)
+        cachedLanguage = CachedLanguage(checker: ObjectIdentifier(checker), candidates: candidates, value: value)
+        return value
     }
 
     private func resolvedChecker() -> TypingSpellChecking {

@@ -262,12 +262,6 @@ private enum TypingKeyPalette {
     static let faceShadow = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.45, light: .black, lightAlpha: 0.22)
 }
 
-private struct TypingKeyPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.brightness(configuration.isPressed ? -0.08 : 0)
-    }
-}
-
 /// The Record key: the primary action on a tap, and on a three-second hold the way back to the Dictate page. The
 /// hold does not start a recording: the page switch removes the key from under the finger, so no tap follows, and
 /// the tap handlers also check that a hold has not already acted.
@@ -317,6 +311,96 @@ private struct TypingRecordKeyControl<Label: View>: View {
     }
 }
 
+/// A key's touch surface. The highlight and the haptic land on touch-down, and the action fires on a release that
+/// stays near the key: a fast thumb that drifts a few points still types, while a deliberate slide away cancels.
+/// Delete repeats from the touch-down while the finger stays put.
+private enum KeyboardKeyTouch {
+    /// How far the finger may drift from where it landed and still count as a tap, in points.
+    static let slop: CGFloat = 12
+    static let repeatDelay = Duration.milliseconds(360)
+    static let repeatInterval = Duration.milliseconds(65)
+}
+
+private struct KeyboardTypeKeyControl<Label: View>: View {
+    let feedback: MuesliHaptics.KeyFeedback
+    let repeats: Bool
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var isDown = false
+    @State private var isCancelled = false
+    @State private var repeatTask: Task<Void, Never>?
+
+    var body: some View {
+        label()
+            .scaleEffect(isDown ? 0.96 : 1)
+            .brightness(isDown ? -0.06 : 0)
+            .animation(.easeOut(duration: 0.09), value: isDown)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isDown, !isCancelled {
+                            isDown = true
+                            MuesliHaptics.play(feedback)
+                            if repeats { startRepeating() }
+                        } else if isDown, !isNearStart(value) {
+                            cancel()
+                        }
+                    }
+                    .onEnded { value in
+                        let fires = !isCancelled && isNearStart(value)
+                        // A repeat key already acted on touch-down; only a tap that skipped the change fires here.
+                        let needsReleaseTap = repeats && !isDown
+                        isDown = false
+                        isCancelled = false
+                        stopRepeat()
+                        if fires, !repeats || needsReleaseTap { action() }
+                    }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
+            .onAppear { reset() }
+            .onDisappear { reset() }
+    }
+
+    private func isNearStart(_ value: DragGesture.Value) -> Bool {
+        value.translation.width * value.translation.width + value.translation.height * value.translation.height
+            <= KeyboardKeyTouch.slop * KeyboardKeyTouch.slop
+    }
+
+    /// Delete acts at once, then again after a pause and at a steady rate until release.
+    private func startRepeating() {
+        guard repeats else { return }
+        action()
+        repeatTask = Task { @MainActor in
+            try? await Task.sleep(for: KeyboardKeyTouch.repeatDelay)
+            while !Task.isCancelled {
+                action()
+                try? await Task.sleep(for: KeyboardKeyTouch.repeatInterval)
+            }
+        }
+    }
+
+    private func cancel() {
+        isDown = false
+        isCancelled = true
+        stopRepeat()
+    }
+
+    private func reset() {
+        isDown = false
+        isCancelled = false
+        stopRepeat()
+    }
+
+    private func stopRepeat() {
+        repeatTask?.cancel()
+        repeatTask = nil
+    }
+}
+
 private struct KeyboardTypeKey: View {
     static let faceInset: CGFloat = 3
 
@@ -334,59 +418,66 @@ private struct KeyboardTypeKey: View {
                 .accessibilityLabel(recordLabel)
                 .accessibilityIdentifier("keyboard.record")
         case .backspace:
-            face(Image(systemName: "delete.left").font(.system(size: 19, weight: .medium)), fill: TypingKeyPalette.specialFill)
-                .holdToRepeat { typing.perform(.backspace) }
-                .accessibilityLabel("Delete")
+            keyControl(fill: TypingKeyPalette.specialFill, feedback: .tap, repeats: true, action: { typing.perform(.backspace) }) {
+                Image(systemName: "delete.left").font(.system(size: 19, weight: .medium))
+            }
+            .accessibilityLabel("Delete")
         case .globe:
             face(Image(systemName: "globe").font(.system(size: 19, weight: .medium)), fill: TypingKeyPalette.specialFill)
                 .overlay(KeyboardGlobeTouchOverlay(controller: controller))
         case .shift:
-            button(fill: typing.state.shift == .off ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill) {
-                typing.perform(.shift)
-            } label: {
+            keyControl(
+                fill: typing.state.shift == .off ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
+                feedback: .modifier,
+                action: { typing.perform(.shift) }
+            ) {
                 Image(systemName: shiftSymbol).font(.system(size: 19, weight: .medium))
             }
             .accessibilityLabel("Shift")
             .accessibilityValue(shiftValue)
         case .space:
-            button(fill: TypingKeyPalette.letterFill) { typing.perform(.space) } label: {
+            keyControl(fill: TypingKeyPalette.letterFill, feedback: .tap, action: { typing.perform(.space) }) {
                 Text("space").font(.system(size: 16))
             }
             .accessibilityLabel("Space")
         case .returnKey:
-            let enabled = typing.state.isReturnEnabled
-            button(fill: key.isProminent ? MuesliTheme.accent : TypingKeyPalette.specialFill) {
-                typing.perform(.returnKey)
-            } label: {
+            keyControl(
+                fill: key.isProminent ? MuesliTheme.accent : TypingKeyPalette.specialFill,
+                feedback: .modifier,
+                action: { typing.perform(.returnKey) }
+            ) {
                 Text(key.label).font(.system(size: 16, weight: key.isProminent ? .semibold : .regular))
             }
             .foregroundStyle(key.isProminent ? Color.white : MuesliTheme.textPrimary)
-            .opacity(enabled ? 1 : 0.45)
+            .opacity(typing.state.isReturnEnabled ? 1 : 0.45)
             .accessibilityLabel(key.label)
         case .switchPage:
-            button(fill: TypingKeyPalette.specialFill) { typing.perform(key.action) } label: {
+            keyControl(fill: TypingKeyPalette.specialFill, feedback: .modifier, action: { typing.perform(key.action) }) {
                 Text(key.label).font(.system(size: 16))
             }
             .accessibilityLabel(key.label)
         case .character(let text):
-            button(fill: key.isSpecial ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill) {
-                typing.perform(.character(text))
-            } label: {
+            keyControl(
+                fill: key.isSpecial ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
+                feedback: .tap,
+                action: { typing.perform(.character(text)) }
+            ) {
                 Text(key.label).font(.system(size: 22))
             }
             .accessibilityLabel(text)
         }
     }
 
-    private func button<Label: View>(
+    private func keyControl<Label: View>(
         fill: Color,
+        feedback: MuesliHaptics.KeyFeedback,
+        repeats: Bool = false,
         action: @escaping () -> Void,
-        @ViewBuilder label: () -> Label
+        @ViewBuilder label: @escaping () -> Label
     ) -> some View {
-        Button(action: action) {
+        KeyboardTypeKeyControl(feedback: feedback, repeats: repeats, action: action) {
             face(label(), fill: fill)
         }
-        .buttonStyle(TypingKeyPressStyle())
     }
 
     /// The painted key, inset inside its tap area.

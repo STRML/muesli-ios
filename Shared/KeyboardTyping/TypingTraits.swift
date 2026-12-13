@@ -10,7 +10,7 @@ enum TypingAutocapitalization: Sendable, Equatable {
     case allCharacters
 }
 
-enum TypingReturnKey: Sendable, Equatable, CaseIterable {
+enum TypingReturnKey: Sendable, Equatable, Hashable, CaseIterable {
     case `default`, go, google, join, next, route, search, send, yahoo, done, emergencyCall, `continue`
 
     var title: String {
@@ -32,7 +32,7 @@ enum TypingReturnKey: Sendable, Equatable, CaseIterable {
     var isProminent: Bool { self != .default }
 }
 
-enum TypingKeyboardVariant: Sendable, Equatable {
+enum TypingKeyboardVariant: Sendable, Equatable, Hashable {
     case standard
     case email
     case url
