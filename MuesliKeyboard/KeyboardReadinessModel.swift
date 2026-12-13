@@ -59,6 +59,14 @@ final class KeyboardReadinessModel {
         recompute()
     }
 
+    /// Applies a record read alongside the rest of the keyboard's refresh, so one SQLite open serves all of it.
+    func reload(record: AppReadinessRecord?) {
+        hasLoaded = true
+        self.record = record
+        hasStoreAccess = true
+        recompute()
+    }
+
     /// The verdict on a persisted handoff, remembered as the request in play.
     @discardableResult
     func judge(_ state: KeyboardHandoffState) -> OwnershipVerdict {

@@ -643,6 +643,148 @@ final class KeyboardControllerTests: XCTestCase {
             XCTAssertFalse(controller.isPrimaryButtonDisabled, "the user cannot start another dictation")
         }
     }
+
+    // MARK: - In-keyboard dictation live typing
+
+    private func makeInKeyboardController(
+        clock: ManualLiveTypingScheduler,
+        host: FakeProxyHost,
+        engine: FakeInKeyboardEngine
+    ) -> KeyboardController {
+        let controller = KeyboardController(store: store, eventBus: bus, liveTypingScheduler: clock.scheduler)
+        controller.inKeyboardDictation = engine
+        controller.currentFullAccess = { true }
+        host.attach(to: controller)
+        controller.prepareInitialPresentationState()
+        return controller
+    }
+
+    private func settle(_ clock: ManualLiveTypingScheduler, _ host: FakeProxyHost) {
+        for _ in 0..<4 {
+            clock.advance(0.25)
+            host.pump()
+        }
+    }
+
+    /// In-keyboard dictation used to show partials in the strip and dump everything at the end. Now the partials
+    /// are marked into the field as they arrive, so the user watches their words appear where they will stay.
+    func testInKeyboardPartialsTypeLiveIntoTheHostField() throws {
+        let clock = ManualLiveTypingScheduler()
+        let host = FakeProxyHost()
+        let engine = FakeInKeyboardEngine()
+        controller = makeInKeyboardController(clock: clock, host: host, engine: engine)
+
+        controller.startDictation()
+        XCTAssertTrue(controller.isInKeyboardCaptureActive)
+        engine.handlers?.onListening()
+        engine.handlers?.onPartial("Hello there")
+        settle(clock, host)
+
+        XCTAssertEqual(host.document, "Hello there")
+        XCTAssertGreaterThan(host.markedLength, 0, "marked words can still be revised by the final pass")
+        XCTAssertEqual(controller.liveTranscript, "Hello there")
+        XCTAssertNil(controller.livePreview, "the field is the preview while live typing writes to it")
+    }
+
+    /// Stop hands the final Parakeet transcript to live typing, which replaces the marked words in place instead of
+    /// inserting a second copy after them.
+    func testStopReplacesLiveWordsWithTheFinalTranscriptInPlace() throws {
+        let clock = ManualLiveTypingScheduler()
+        let host = FakeProxyHost()
+        let engine = FakeInKeyboardEngine()
+        controller = makeInKeyboardController(clock: clock, host: host, engine: engine)
+
+        controller.startDictation()
+        engine.handlers?.onPartial("hello world how are")
+        settle(clock, host)
+        XCTAssertEqual(host.document, "hello world how are")
+
+        controller.primaryAction()
+        XCTAssertEqual(engine.finishCount, 1, "Stop ends the recording")
+        XCTAssertEqual(controller.dictationPhase, .transcribing)
+
+        engine.handlers?.onCompleted("Hello world, how are you?", InKeyboardDictationSession.engineIdentifier)
+        settle(clock, host)
+
+        XCTAssertEqual(host.document, "Hello world, how are you?")
+        XCTAssertEqual(host.markedLength, 0)
+        XCTAssertEqual(controller.dictationPhase, .idle)
+        XCTAssertEqual(controller.statusText, "Inserted")
+        XCTAssertEqual(try store.resultsHistory().first?.text, "Hello world, how are you?")
+    }
+
+    /// Cancel takes the marked words back out, so nothing half-heard is left in the field.
+    func testCancelRemovesLiveWordsFromTheField() throws {
+        let clock = ManualLiveTypingScheduler()
+        let host = FakeProxyHost()
+        let engine = FakeInKeyboardEngine()
+        controller = makeInKeyboardController(clock: clock, host: host, engine: engine)
+
+        controller.startDictation()
+        engine.handlers?.onPartial("Never mind")
+        settle(clock, host)
+        XCTAssertEqual(host.document, "Never mind")
+
+        controller.cancelActiveDictation()
+        settle(clock, host)
+
+        XCTAssertEqual(host.document, "")
+        XCTAssertEqual(engine.cancelCount, 1)
+        XCTAssertEqual(controller.dictationPhase, .idle)
+        XCTAssertTrue(try store.resultsHistory().isEmpty)
+    }
+
+    /// A host that ignores marked text shows nothing, so the strip keeps the preview and the final text is inserted
+    /// at the cursor the way it always was.
+    func testAHostThatRejectsMarkedTextFallsBackToTheStripAndPlainInsert() throws {
+        let clock = ManualLiveTypingScheduler()
+        let host = FakeProxyHost(behavior: .ignoresMarked)
+        let engine = FakeInKeyboardEngine()
+        controller = makeInKeyboardController(clock: clock, host: host, engine: engine)
+
+        controller.startDictation()
+        engine.handlers?.onPartial("Hello there")
+        settle(clock, host)
+
+        XCTAssertEqual(host.document, "")
+        XCTAssertNotNil(controller.livePreview, "the strip previews while the host cannot take marked words")
+
+        controller.primaryAction()
+        engine.handlers?.onCompleted("Hello there.", InKeyboardDictationSession.engineIdentifier)
+        settle(clock, host)
+
+        XCTAssertEqual(host.document, "Hello there.")
+        XCTAssertEqual(host.markedLength, 0)
+        XCTAssertEqual(controller.dictationPhase, .idle)
+    }
+}
+
+@MainActor
+private final class FakeInKeyboardEngine: InKeyboardDictating {
+    var availability: InKeyboardDictationAvailability = .available
+    private(set) var handlers: InKeyboardDictationHandlers?
+    private(set) var startCount = 0
+    private(set) var finishCount = 0
+    private(set) var cancelCount = 0
+
+    func availability(hasFullAccess: Bool) -> InKeyboardDictationAvailability {
+        hasFullAccess ? availability : .needsFullAccess
+    }
+
+    func start(handlers: InKeyboardDictationHandlers) -> Bool {
+        startCount += 1
+        self.handlers = handlers
+        return true
+    }
+
+    func finish() { finishCount += 1 }
+
+    func cancel() {
+        cancelCount += 1
+        handlers = nil
+    }
+
+    var holdsModelAudio: Bool { false }
 }
 
 final class StubEventBus: CrossProcessEventStreaming, @unchecked Sendable {

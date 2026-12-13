@@ -22,6 +22,23 @@ struct SharedStoreHistorySnapshot: Sendable, Equatable {
     let transcripts: [Transcript]
 }
 
+/// Everything the keyboard reads on a refresh, from one SQLite connection and one transaction. The keyboard used
+/// to open the database once per value (eight to ten opens per refresh, each with its own pragmas) and deserialize
+/// the whole history to read its newest row.
+struct KeyboardRefreshSnapshot: Sendable, Equatable {
+    var appReadiness: AppReadinessRecord?
+    var modelCatalog: KeyboardTranscriptionModelCatalog?
+    var modelSelectionRequest: KeyboardTranscriptionModelSelectionRequest?
+    var runtimeStatus: KeyboardRuntimeStatus?
+    var status: DictationStatus = .idle
+    var handoffState: KeyboardHandoffState = .idle
+    var pendingCommand: DictationCommand?
+    var liveTranscript: KeyboardLiveTranscript?
+    /// The newest history row, read with `LIMIT 1` instead of decoding the whole history.
+    var latestResult: DictationResult?
+    var pendingDeliveries: [DictationResult] = []
+}
+
 struct SharedStore: Sendable {
     private let appGroupIdentifier: String
     private let overrideContainerURL: URL?
@@ -32,6 +49,9 @@ struct SharedStore: Sendable {
     /// request always names the process working on it. The keyboard's store has none and carries the stored owner
     /// forward instead.
     private let bootID: UUID?
+    /// Resolved once per store: every database call used to hit `FileManager` (and, with an override URL, create the
+    /// directory) before opening SQLite.
+    private let containerURLCache = ResolvedContainerURL()
 
     init(
         appGroupIdentifier: String = MuesliAppConstants.appGroupIdentifier,
@@ -242,6 +262,12 @@ struct SharedStore: Sendable {
 
     func keyboardLiveTranscript() throws -> KeyboardLiveTranscript? {
         try database().value(KeyboardLiveTranscript.self, key: .keyboardLiveTranscript)
+    }
+
+    /// Everything the keyboard shows, from one SQLite open and one transaction. Replaces eight to ten separate
+    /// opens per refresh, and reads the newest history row with `LIMIT 1` instead of decoding all of it.
+    func keyboardRefreshSnapshot() throws -> KeyboardRefreshSnapshot {
+        try database().keyboardRefreshSnapshot()
     }
 
     func clearKeyboardLiveTranscript() throws {
@@ -674,15 +700,39 @@ struct SharedStore: Sendable {
     }
 
     private func containerURL() throws -> URL {
-        if let overrideContainerURL {
-            try FileManager.default.createDirectory(at: overrideContainerURL, withIntermediateDirectories: true)
-            return overrideContainerURL
-        }
+        try containerURLCache.resolve {
+            if let overrideContainerURL {
+                try FileManager.default.createDirectory(at: overrideContainerURL, withIntermediateDirectories: true)
+                return overrideContainerURL
+            }
 
-        guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) else {
-            throw SharedStoreError.appGroupUnavailable(appGroupIdentifier)
+            guard let url = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: appGroupIdentifier
+            ) else {
+                throw SharedStoreError.appGroupUnavailable(appGroupIdentifier)
+            }
+            return url
         }
-        return url
+    }
+}
+
+/// A one-shot memo for the store's container URL. The store is a value type, so the memo lives in a small locked
+/// box that its copies share.
+final class ResolvedContainerURL: @unchecked Sendable {
+    private let lock = NSLock()
+    private var url: URL?
+
+    func resolve(_ build: () throws -> URL) rethrows -> URL {
+        lock.lock()
+        let cached = url
+        lock.unlock()
+        if let cached { return cached }
+
+        let resolved = try build()
+        lock.lock()
+        url = resolved
+        lock.unlock()
+        return resolved
     }
 }
 
@@ -1110,7 +1160,6 @@ private struct SharedStoreDatabase {
 
     func pendingKeyboardDeliveries() throws -> [DictationResult] {
         try withDatabase { db in
-            var results: [DictationResult] = []
             try transaction(db: db) {
                 // Upgrade an existing resultReady without replaying old history.
                 if let data = try valueData(key: .keyboardHandoffState, db: db) {
@@ -1119,15 +1168,91 @@ private struct SharedStoreDatabase {
                         try enqueueKeyboardDelivery(for: id, db: db)
                     }
                 }
-                results = try queryBlobs("""
-                    SELECT h.payload FROM keyboard_deliveries d
-                    JOIN result_history h ON h.request_id = d.request_id
-                    WHERE h.deleted_at IS NULL ORDER BY d.queued_at, d.rowid
+                return try queuedKeyboardDeliveries(db: db)
+            }
+        }
+    }
+
+    private func queuedKeyboardDeliveries(db: OpaquePointer) throws -> [DictationResult] {
+        try queryBlobs("""
+            SELECT h.payload FROM keyboard_deliveries d
+            JOIN result_history h ON h.request_id = d.request_id
+            WHERE h.deleted_at IS NULL ORDER BY d.queued_at, d.rowid
+            """, db: db) { _ in }
+            .map { try decoder.decode(DictationResult.self, from: $0) }
+    }
+
+    /// The keyboard's whole refresh in one open and one transaction. Every value is decoded here, so the caller
+    /// does no further store reads.
+    func keyboardRefreshSnapshot() throws -> KeyboardRefreshSnapshot {
+        try withDatabase { db in
+            try transaction(db: db) {
+                var snapshot = KeyboardRefreshSnapshot()
+                let values = try keyValuePayloads(Self.keyboardRefreshKeys, db: db)
+
+                func decode<T: Decodable>(_ type: T.Type, _ key: SharedStoreKey) throws -> T? {
+                    guard let data = values[key.rawValue] else { return nil }
+                    return try decoder.decode(T.self, from: data)
+                }
+
+                snapshot.appReadiness = try decode(AppReadinessRecord.self, .appReadiness)
+                snapshot.modelCatalog = try decode(KeyboardTranscriptionModelCatalog.self, .keyboardModelCatalog)
+                snapshot.modelSelectionRequest = try decode(
+                    KeyboardTranscriptionModelSelectionRequest.self, .keyboardModelSelectionRequest
+                )
+                snapshot.runtimeStatus = try decode(KeyboardRuntimeStatus.self, .keyboardRuntimeStatus)
+                snapshot.status = try decode(DictationStatus.self, .dictationStatus) ?? .idle
+                snapshot.handoffState = try decode(KeyboardHandoffState.self, .keyboardHandoffState) ?? .idle
+                snapshot.pendingCommand = try decode(DictationCommand.self, .pendingCommand)
+                snapshot.liveTranscript = try decode(KeyboardLiveTranscript.self, .keyboardLiveTranscript)
+
+                snapshot.latestResult = try querySingleBlob("""
+                    SELECT payload FROM result_history
+                    WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 1
                     """, db: db) { _ in }
                     .map { try decoder.decode(DictationResult.self, from: $0) }
+
+                // A queued resultReady is upgraded exactly as `pendingKeyboardDeliveries` would.
+                if snapshot.handoffState.phase == .resultReady, let id = snapshot.handoffState.requestID {
+                    try enqueueKeyboardDelivery(for: id, db: db)
+                }
+                snapshot.pendingDeliveries = try queuedKeyboardDeliveries(db: db)
+                return snapshot
             }
-            return results
         }
+    }
+
+    private static let keyboardRefreshKeys: [SharedStoreKey] = [
+        .appReadiness,
+        .keyboardModelCatalog,
+        .keyboardModelSelectionRequest,
+        .keyboardRuntimeStatus,
+        .dictationStatus,
+        .keyboardHandoffState,
+        .pendingCommand,
+        .keyboardLiveTranscript,
+    ]
+
+    /// Reads several key-values in one statement, so the refresh pays one query instead of one per key.
+    private func keyValuePayloads(_ keys: [SharedStoreKey], db: OpaquePointer) throws -> [String: Data] {
+        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+        let rows = try queryRows(
+            "SELECT key, payload FROM key_values WHERE key IN (\(placeholders))",
+            db: db,
+            bindValues: { statement in
+                for (offset, key) in keys.enumerated() {
+                    try bind(key.rawValue, to: statement, at: Int32(offset + 1))
+                }
+            },
+            read: { statement in
+                (sqliteColumnString(statement, 0), sqliteColumnData(statement, 1))
+            }
+        )
+        var values: [String: Data] = [:]
+        for (key, data) in rows {
+            if let key, let data { values[key] = data }
+        }
+        return values
     }
 
     func acknowledgeKeyboardDelivery(for requestID: UUID) throws {
@@ -2082,10 +2207,7 @@ private struct SharedStoreDatabase {
     }
 
     private func configure(_ db: OpaquePointer) throws {
-        try exec("PRAGMA busy_timeout = 5000", db: db)
-        try exec("PRAGMA journal_mode = WAL", db: db)
-        try exec("PRAGMA synchronous = NORMAL", db: db)
-        try exec("PRAGMA foreign_keys = ON", db: db)
+        try exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;", db: db)
     }
 
     private func ensureInitialized(_ db: OpaquePointer) throws {
@@ -2094,6 +2216,8 @@ private struct SharedStoreDatabase {
 
         guard !Self.initializedDatabasePaths.contains(databaseURL.path) else { return }
 
+        // WAL mode is persisted in the database header, so it is set once per file rather than on every open.
+        try exec("PRAGMA journal_mode = WAL", db: db)
         try exec(Self.schemaSQL, db: db)
         try migrateSchemaIfNeeded(db)
         try migrateLegacyJSONIfNeeded(db)
@@ -3022,11 +3146,12 @@ private struct SharedStoreDatabase {
         }.first ?? nil
     }
 
-    private func transaction(db: OpaquePointer, _ body: () throws -> Void) throws {
+    private func transaction<T>(db: OpaquePointer, _ body: () throws -> T) throws -> T {
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
         do {
-            try body()
+            let value = try body()
             try exec("COMMIT", db: db)
+            return value
         } catch {
             try? exec("ROLLBACK", db: db)
             throw error

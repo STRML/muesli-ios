@@ -2515,6 +2515,76 @@ final class SharedStoreTests: XCTestCase {
             XCTAssertEqual(try app.keyboardModelSelectionRequest()?.id, newer.id)
         }
     }
+
+    /// The keyboard's refresh used to open SQLite once per value (and decode the whole history to read its newest
+    /// row). One snapshot read must beat those separate reads by a wide margin, and stay in single-digit
+    /// milliseconds even with 500 rows of history.
+    func testKeyboardRefreshSnapshotIsFasterThanSeparateReads() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = Muesli.SharedStore(containerURL: directory)
+        let request = Muesli.DictationRequest()
+        try store.claimRequest(request)
+        try store.saveKeyboardHandoffState(.init(requestID: request.id, phase: .recordingStarted))
+        try store.saveKeyboardRuntimeStatus(.init(
+            isActive: true, activeRequestID: request.id, phase: .recording, supportsBackgroundStart: true, inputLevel: 0.4
+        ))
+        for index in 0..<500 {
+            try store.saveResult(.init(
+                requestID: UUID(),
+                text: "dictation \(index)",
+                createdAt: Date(timeIntervalSince1970: TimeInterval(index)),
+                engineIdentifier: "test"
+            ))
+        }
+
+        let snapshot = try store.keyboardRefreshSnapshot()
+        XCTAssertEqual(snapshot.handoffState.requestID, request.id)
+        XCTAssertEqual(snapshot.handoffState.phase, .recordingStarted)
+        XCTAssertEqual(snapshot.runtimeStatus?.inputLevel, 0.4)
+        XCTAssertEqual(snapshot.latestResult?.text, "dictation 499")
+        XCTAssertTrue(snapshot.pendingDeliveries.isEmpty)
+        XCTAssertEqual(snapshot.appReadiness, try store.appReadiness())
+        XCTAssertEqual(snapshot.modelCatalog, try store.keyboardModelCatalog())
+        XCTAssertEqual(snapshot.pendingCommand, try store.pendingCommand())
+        XCTAssertEqual(snapshot.liveTranscript, try store.keyboardLiveTranscript())
+
+        func separateReads() throws {
+            _ = try store.appReadiness()
+            _ = try store.keyboardModelCatalog()
+            _ = try store.keyboardModelSelectionRequest()
+            _ = try store.keyboardRuntimeStatus()
+            _ = try store.status()
+            _ = try store.keyboardHandoffState()
+            _ = try store.pendingCommand()
+            _ = try store.keyboardLiveTranscript()
+            _ = try store.resultsHistory().first
+            _ = try store.pendingKeyboardDeliveries()
+        }
+
+        func medianMilliseconds(_ body: () throws -> Void) rethrows -> Double {
+            var samples: [Double] = []
+            for _ in 0..<15 {
+                let start = Date()
+                try body()
+                samples.append(Date().timeIntervalSince(start) * 1_000)
+            }
+            samples.sort()
+            return samples[samples.count / 2]
+        }
+
+        let snapshotMedian = try medianMilliseconds { _ = try store.keyboardRefreshSnapshot() }
+        let separateMedian = try medianMilliseconds { try separateReads() }
+
+        XCTAssertLessThan(
+            snapshotMedian, 25,
+            "one open must stay fast even with 500 rows (was \(snapshotMedian) ms)"
+        )
+        XCTAssertLessThan(
+            snapshotMedian * 3, separateMedian,
+            "one snapshot (\(snapshotMedian) ms) must be at least 3x faster than separate reads (\(separateMedian) ms)"
+        )
+    }
 }
 
 private extension SharedStoreTests {
