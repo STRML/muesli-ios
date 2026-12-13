@@ -270,6 +270,10 @@ struct SharedStore: Sendable {
         try database().keyboardRefreshSnapshot()
     }
 
+    func latestResult() throws -> DictationResult? {
+        try database().latestResult()
+    }
+
     func clearKeyboardLiveTranscript() throws {
         try database().clearValue(key: .keyboardLiveTranscript)
         eventPoster.post(.liveTranscriptChanged)
@@ -1182,11 +1186,11 @@ private struct SharedStoreDatabase {
             .map { try decoder.decode(DictationResult.self, from: $0) }
     }
 
-    /// The keyboard's whole refresh in one open and one transaction. Every value is decoded here, so the caller
-    /// does no further store reads.
+    /// The keyboard's whole refresh in one open and a read-only transaction (no write lock unless a legacy
+    /// `resultReady` handoff needs upgrading into `pendingDeliveries`).
     func keyboardRefreshSnapshot() throws -> KeyboardRefreshSnapshot {
         try withDatabase { db in
-            try transaction(db: db) {
+            var snapshot = try readTransaction(db: db) {
                 var snapshot = KeyboardRefreshSnapshot()
                 let values = try keyValuePayloads(Self.keyboardRefreshKeys, db: db)
 
@@ -1205,21 +1209,35 @@ private struct SharedStoreDatabase {
                 snapshot.handoffState = try decode(KeyboardHandoffState.self, .keyboardHandoffState) ?? .idle
                 snapshot.pendingCommand = try decode(DictationCommand.self, .pendingCommand)
                 snapshot.liveTranscript = try decode(KeyboardLiveTranscript.self, .keyboardLiveTranscript)
-
-                snapshot.latestResult = try querySingleBlob("""
-                    SELECT payload FROM result_history
-                    WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 1
-                    """, db: db) { _ in }
-                    .map { try decoder.decode(DictationResult.self, from: $0) }
-
-                // A queued resultReady is upgraded exactly as `pendingKeyboardDeliveries` would.
-                if snapshot.handoffState.phase == .resultReady, let id = snapshot.handoffState.requestID {
-                    try enqueueKeyboardDelivery(for: id, db: db)
-                }
+                snapshot.latestResult = try latestResult(db: db)
                 snapshot.pendingDeliveries = try queuedKeyboardDeliveries(db: db)
                 return snapshot
             }
+
+            if snapshot.handoffState.phase == .resultReady,
+               let id = snapshot.handoffState.requestID,
+               !snapshot.pendingDeliveries.contains(where: { $0.requestID == id }) {
+                snapshot.pendingDeliveries = try transaction(db: db) {
+                    try enqueueKeyboardDelivery(for: id, db: db)
+                    return try queuedKeyboardDeliveries(db: db)
+                }
+            }
+            return snapshot
         }
+    }
+
+    func latestResult() throws -> DictationResult? {
+        try withDatabase { db in
+            try latestResult(db: db)
+        }
+    }
+
+    private func latestResult(db: OpaquePointer) throws -> DictationResult? {
+        try querySingleBlob("""
+            SELECT payload FROM result_history
+            WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 1
+            """, db: db) { _ in }
+            .map { try decoder.decode(DictationResult.self, from: $0) }
     }
 
     private static let keyboardRefreshKeys: [SharedStoreKey] = [

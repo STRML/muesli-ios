@@ -535,7 +535,6 @@ final class KeyboardController {
     }
 
     func primaryAction() {
-        // In-keyboard capture owns its state; refreshing would only open SQLite for nothing.
         if !isInKeyboardCaptureActive { refreshLatestDictation() }
         guard !isBlockedByAppVoiceNote else { return }
         switch dictationPhase {
@@ -550,7 +549,7 @@ final class KeyboardController {
 
     func insertLatestDictation() {
         do {
-            guard let result = try store.resultsHistory().first else {
+            guard let result = try store.latestResult() else {
                 latestResultID = nil
                 hasLatestDictation = false
                 statusText = "Record a voice note first"
@@ -1857,18 +1856,27 @@ final class KeyboardController {
 
     static let keptWordsMessage = "Kept what was typed. Full text is in Muesli"
 
-    /// A dictation's text: it replaces the words typed live in place, or goes in at the cursor as it always did.
-    private func deliverDictation(_ result: DictationResult) {
-        switch liveTyper.final(result.text, requestID: result.requestID) {
+    /// A dictation's text: replaces the words typed live in place (with a soft haptic), or inserts at the cursor.
+    /// Returns a delivery note when final insertion was withheld.
+    @discardableResult
+    private func deliverFinalText(_ text: String, requestID: UUID) -> String? {
+        switch liveTyper.final(text, requestID: requestID) {
         case .replacedInPlace:
-            lastInsertedCharacterCount = result.text.count
+            lastInsertedCharacterCount = text.count
             typing.engine.noteExternalInsertion()
-        case .insertPlain(let text):
-            insertDictatedText(text)
+            MuesliHaptics.dictationLiveCorrected()
+            return nil
+        case .insertPlain(let plain):
+            insertDictatedText(plain)
+            return nil
         case .withheld(let reason):
-            deliveryNote = Self.keptWordsMessage
             KeyboardDiagnosticsLog.record("live_typing.final_withheld", ["reason": reason.rawValue])
+            return Self.keptWordsMessage
         }
+    }
+
+    private func deliverDictation(_ result: DictationResult) {
+        deliveryNote = deliverFinalText(result.text, requestID: result.requestID)
     }
 
     /// Text Muesli writes itself (a transcript, a rewrite, an Undo edit): never autocorrected, and a pending
@@ -2065,20 +2073,7 @@ extension KeyboardController {
             resetInKeyboardState(status: "No speech heard")
             return
         }
-        // The final text replaces the words typed live in place, exactly as a delivered handoff result does.
-        let status: String
-        switch liveTyper.final(text, requestID: requestID) {
-        case .replacedInPlace:
-            lastInsertedCharacterCount = text.count
-            typing.engine.noteExternalInsertion()
-            status = "Inserted"
-        case .insertPlain(let plain):
-            insertDictatedText(plain)
-            status = "Inserted"
-        case .withheld(let reason):
-            KeyboardDiagnosticsLog.record("live_typing.final_withheld", ["reason": reason.rawValue])
-            status = Self.keptWordsMessage
-        }
+        let status = deliverFinalText(text, requestID: requestID) ?? "Inserted"
         saveInKeyboardResult(text: text, requestID: requestID, engine: engine)
         resetInKeyboardState(status: status)
     }
