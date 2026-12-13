@@ -363,29 +363,6 @@ private struct ActionButtonModeCard: View {
     }
 }
 
-private struct ActionButtonOutputPreview: View {
-    let mode: ActionButtonCaptureMode
-    private var tint: Color { mode == .dictation ? MuesliTheme.accent : MuesliTheme.syncGreen }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("A GLIMPSE OF THE RESULT").font(.system(.caption2, weight: .semibold)).tracking(1.2)
-                Spacer()
-                Text("Preview").font(MuesliTheme.caption())
-            }.foregroundStyle(MuesliTheme.textSecondary)
-            Rectangle().fill(tint).frame(width: 32, height: 3).accessibilityHidden(true)
-            Text(mode == .dictation ? "Let's make space for a good idea." : "Monday's next big idea")
-                .font(.title3.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-            Label(mode == .dictation ? "Ready to paste from your clipboard" : "Recording, transcript, and notes in Meetings",
-                  systemImage: mode == .dictation ? "text.cursor" : "note.text")
-                .font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary)
-        }
-        .padding(.vertical, 6)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct ActionButtonShortcutImportSheet: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> UIActivityViewController {

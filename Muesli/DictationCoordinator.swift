@@ -134,6 +134,11 @@ final class DictationCoordinator {
     private var pendingICloudSyncReason: String?
     private var iCloudSyncGeneration = 0
     @ObservationIgnored private var historyPresentationPublicationIsSuspended = false
+    @ObservationIgnored private var historyRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var historyRefreshRequests = 0
+    /// Replaceable in tests, like `syncKeyboardModels`.
+    @ObservationIgnored var historySnapshotLoader: @Sendable () throws -> SharedStoreHistorySnapshot
+    @ObservationIgnored private var lastPublishedKeyboardModelCatalog: KeyboardTranscriptionModelCatalog?
     @ObservationIgnored private let iCloudSyncRuntime = MuesliCKSyncRuntime.shared
     @ObservationIgnored nonisolated(unsafe) private var iCloudRemoteChangesObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var iCloudSyncProgressObserver: NSObjectProtocol?
@@ -292,9 +297,9 @@ final class DictationCoordinator {
         let downloaded = Set(LocalTranscriptionModel.allCases.filter(exists))
         if downloaded != downloadedTranscriptionModels {
             // A download or removal changes which models the keyboard can run.
+            downloadedTranscriptionModels = downloaded
             requestKeyboardModelSync()
         }
-        downloadedTranscriptionModels = downloaded
         if modelPreparation.isReady, !downloadedTranscriptionModels.contains(selectedTranscriptionModel) {
             modelPreparation = ModelPreparationState(
                 status: "\(selectedTranscriptionModel.shortName) is not downloaded",
@@ -514,6 +519,7 @@ final class DictationCoordinator {
         self.store = store
         self.eventBus = eventBus
         self.boot = boot
+        historySnapshotLoader = { try store.historySnapshot() }
         readinessPublisher = AppReadinessPublisher(store: store, boot: boot)
         voiceNoteCheckpointStore = VoiceNoteCheckpointStore(store: store)
         ModelBackgroundDownloadService.shared.delegate = self
@@ -712,7 +718,8 @@ final class DictationCoordinator {
     }
 
     func refreshAudioInputRoute() {
-        audioInputRouteText = AudioInputRouteManager.currentSnapshot().displayText
+        let text = AudioInputRouteManager.currentSnapshot().displayText
+        if text != audioInputRouteText { audioInputRouteText = text }
     }
 
     private func beginKeyboardMicSession() -> UUID {
@@ -1452,7 +1459,7 @@ final class DictationCoordinator {
             didChange = true
         }
         if didChange {
-            refreshHistory()
+            requestHistoryRefresh()
         }
     }
 
@@ -2869,7 +2876,7 @@ final class DictationCoordinator {
         realtimeDictationCommittedText = ""
         clearKeyboardLiveTranscript()
         statusText = message
-        refreshHistory()
+        requestHistoryRefresh()
         Task { [liveActivityController] in
             await liveActivityController.end(
                 phase: "Stopped", detail: "Transcription stopped",
@@ -2985,58 +2992,93 @@ final class DictationCoordinator {
         }
     }
 
+    /// Reads the whole history now and publishes it. Startup and the pull-to-refresh gesture need the
+    /// arrays up to date when this returns; everything that saves and then wants the screen to catch up
+    /// uses `requestHistoryRefresh()` so a burst of saves costs one read.
     func refreshHistory() {
         #if DEBUG
         guard !Self.shouldConfigureForUITestingFromLaunchArguments() else { return }
         #endif
         do {
-            let snapshot = try store.historySnapshot()
-            let persistedSessions = snapshot.sessions
-            let inventoryActiveSession = activeSession?.kind == .meeting ? nil : activeSession
-            let repairedSessions = RecordingSessionInventory.preservingActiveSession(
-                inventoryActiveSession,
-                in: persistedSessions
-            )
-            if let inventoryActiveSession,
-               !persistedSessions.contains(where: { $0.id == inventoryActiveSession.id }) {
-                AppTelemetry.failure(
-                    "recording_session_inventory_repaired",
-                    domain: .stateMachine,
-                    stage: "history_refresh",
-                    reason: "active_session_missing",
-                    parameters: [
-                        "kind": inventoryActiveSession.kind.rawValue,
-                        "phase": inventoryActiveSession.phase.rawValue,
-                    ]
-                )
-            }
-            historyPresentationPublicationIsSuspended = true
-            defer {
-                historyPresentationPublicationIsSuspended = false
-                publishVoiceNoteHistoryPresentationIfNeeded()
-            }
-            reconcileMeetingRuntime(with: persistedSessions, reason: "history_refresh")
-            deletedResultSessionIDs = snapshot.deletedResultSessionIDs
-            dictationHistory = snapshot.history
-            recordingSessions = repairedSessions
-            transcriptCache = transcriptsBySessionID(snapshot.transcripts)
-            lastTranscript = snapshot.history.first?.text ?? lastTranscript
+            applyHistorySnapshot(try historySnapshotLoader())
         } catch {
             statusText = error.localizedDescription
         }
     }
 
-    /// Inline keyboard results have no app recording session or handoff to reconcile.
-    func refreshInlineKeyboardHistory() {
+    /// Coalesces the refreshes that follow saves and syncs into one read off the main actor. A save
+    /// sequence used to open SQLite and decode the entire history once per save, on the main thread.
+    func requestHistoryRefresh() {
         #if DEBUG
         guard !Self.shouldConfigureForUITestingFromLaunchArguments() else { return }
         #endif
-        guard let persistedHistory = try? store.resultsHistory() else { return }
-        let inlineResults = persistedHistory.filter { $0.source == "keyboard_inline" }
-        guard inlineResults != dictationHistory.filter({ $0.source == "keyboard_inline" }) else { return }
-        let appResults = dictationHistory.filter { $0.source != "keyboard_inline" }
-        dictationHistory = (appResults + inlineResults).sorted { $0.createdAt > $1.createdAt }
-        lastTranscript = dictationHistory.first?.text ?? ""
+        historyRefreshRequests += 1
+        guard historyRefreshTask == nil else { return }
+        let load = historySnapshotLoader
+        historyRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Requests that arrived before the read began are covered by it; only a save that
+            // lands after it starts can leave the snapshot stale.
+            let requestedAt = self.historyRefreshRequests
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<SharedStoreHistorySnapshot, Error> in
+                do { return .success(try load()) } catch { return .failure(error) }
+            }.value
+            self.historyRefreshTask = nil
+            switch result {
+            case .success(let snapshot):
+                self.applyHistorySnapshot(snapshot)
+            case .failure(let error):
+                self.statusText = error.localizedDescription
+            }
+            if self.historyRefreshRequests != requestedAt {
+                self.requestHistoryRefresh()
+            }
+        }
+    }
+
+    private func applyHistorySnapshot(_ snapshot: SharedStoreHistorySnapshot) {
+        let persistedSessions = snapshot.sessions
+        let inventoryActiveSession = activeSession?.kind == .meeting ? nil : activeSession
+        let repairedSessions = RecordingSessionInventory.preservingActiveSession(
+            inventoryActiveSession,
+            in: persistedSessions
+        )
+        if let inventoryActiveSession,
+           !persistedSessions.contains(where: { $0.id == inventoryActiveSession.id }) {
+            AppTelemetry.failure(
+                "recording_session_inventory_repaired",
+                domain: .stateMachine,
+                stage: "history_refresh",
+                reason: "active_session_missing",
+                parameters: [
+                    "kind": inventoryActiveSession.kind.rawValue,
+                    "phase": inventoryActiveSession.phase.rawValue,
+                ]
+            )
+        }
+        historyPresentationPublicationIsSuspended = true
+        defer {
+            historyPresentationPublicationIsSuspended = false
+            publishVoiceNoteHistoryPresentationIfNeeded()
+        }
+        reconcileMeetingRuntime(with: persistedSessions, reason: "history_refresh")
+        // Publishing an equal value still invalidates every list that reads it, so only publish news.
+        if deletedResultSessionIDs != snapshot.deletedResultSessionIDs {
+            deletedResultSessionIDs = snapshot.deletedResultSessionIDs
+        }
+        if dictationHistory != snapshot.history {
+            dictationHistory = snapshot.history
+        }
+        if recordingSessions != repairedSessions {
+            recordingSessions = repairedSessions
+        }
+        let transcripts = transcriptsBySessionID(snapshot.transcripts)
+        if transcriptCache != transcripts {
+            transcriptCache = transcripts
+        }
+        if let newest = snapshot.history.first?.text, newest != lastTranscript {
+            lastTranscript = newest
+        }
     }
 
     private func publishVoiceNoteHistoryPresentationIfNeeded() {
@@ -3740,7 +3782,7 @@ final class DictationCoordinator {
         try? store.saveSession(session)
         activeSession = session
         statusText = "Transcribing"
-        refreshHistory()
+        requestHistoryRefresh()
         AppTelemetry.contextualSignal(
             "long_voice_note_transcription_retried",
             parameters: voiceNoteTelemetryParameters(session: session)
@@ -3841,7 +3883,7 @@ final class DictationCoordinator {
                 activeSession = nil
                 statusText = "Ready"
                 finishVoiceNoteLifecycle(sessionID: sessionID)
-                refreshHistory()
+                requestHistoryRefresh()
             } catch is CancellationError {
                 guard isCurrentVoiceNoteLifecycle(
                     sessionID: sessionID,
@@ -3858,7 +3900,7 @@ final class DictationCoordinator {
                 )
                 activeSession = nil
                 statusText = session.errorMessage ?? "Transcription interrupted"
-                refreshHistory()
+                requestHistoryRefresh()
             } catch {
                 guard isCurrentVoiceNoteLifecycle(
                     sessionID: sessionID,
@@ -3876,7 +3918,7 @@ final class DictationCoordinator {
                 )
                 activeSession = nil
                 statusText = session.errorMessage ?? "Transcription failed"
-                refreshHistory()
+                requestHistoryRefresh()
                 AppTelemetry.failure(
                     "long_voice_note_transcription_failed",
                     domain: .transcription,
@@ -3950,7 +3992,7 @@ final class DictationCoordinator {
             if let index = recordingSessions.firstIndex(where: { $0.id == storedSession.id }) {
                 recordingSessions[index] = storedSession
             } else {
-                refreshHistory()
+                requestHistoryRefresh()
             }
 
             clipboardStatusText = "Audio deleted"
@@ -3980,7 +4022,7 @@ final class DictationCoordinator {
             if let index = recordingSessions.firstIndex(where: { $0.id == session.id }) {
                 recordingSessions[index] = session
             } else {
-                refreshHistory()
+                requestHistoryRefresh()
             }
             clipboardStatusText = "Title updated"
             clearClipboardStatusSoon()
@@ -3997,7 +4039,7 @@ final class DictationCoordinator {
             guard try store.updateMeetingManualNotes(sessionID: sessionID, manualNotes: notes) else {
                 clipboardStatusText = "Notes save failed"
                 clearClipboardStatusSoon()
-                refreshHistory()
+                requestHistoryRefresh()
                 return
             }
 
@@ -4007,7 +4049,7 @@ final class DictationCoordinator {
             if let index = recordingSessions.firstIndex(where: { $0.id == sessionID }) {
                 recordingSessions[index].manualNotes = notes
             } else {
-                refreshHistory()
+                requestHistoryRefresh()
             }
             scheduleICloudSyncAfterLocalChange(reason: "meeting_manual_notes_updated")
             AppTelemetry.signal("meeting_manual_notes_updated")
@@ -4238,7 +4280,7 @@ final class DictationCoordinator {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             self?.iCloudRemoteRefreshTask = nil
-            self?.refreshHistory()
+            self?.requestHistoryRefresh()
         }
     }
 
@@ -4546,9 +4588,10 @@ final class DictationCoordinator {
     }
 
     private func publishKeyboardModelCatalog() {
+        let pendingRequest = try? store.keyboardModelSelectionRequest()
         if !isAdoptingKeyboardModelPick,
            canSelectTranscriptionModelsFromKeyboard,
-           (try? store.keyboardModelSelectionRequest()) != nil {
+           pendingRequest != nil {
             // A keyboard pick waited for the app to become idle.
             processPendingKeyboardModelSelection()
             return
@@ -4556,7 +4599,7 @@ final class DictationCoordinator {
         // A keyboard pick the app can't adopt yet (busy recording, or its
         // clear failed) stays the keyboard's selection; publishing the app's
         // older choice would switch the keyboard back.
-        let pendingPick = (try? store.keyboardModelSelectionRequest())
+        let pendingPick = pendingRequest
             .flatMap { LocalTranscriptionModel(rawValue: $0.modelRawValue) }
             .flatMap { $0.isDownloaded ? $0 : nil }
         let catalog = KeyboardTranscriptionModelCatalog(
@@ -4564,6 +4607,14 @@ final class DictationCoordinator {
             models: LocalTranscriptionModel.availableModels.map(\.keyboardCatalogOption),
             canSelectModels: canSelectTranscriptionModelsFromKeyboard
         )
+        // Every session transition republishes this; a catalog the keyboard already has is not news.
+        if let last = lastPublishedKeyboardModelCatalog,
+           last.selectedRawValue == catalog.selectedRawValue,
+           last.models == catalog.models,
+           last.canSelectModels == catalog.canSelectModels {
+            return
+        }
+        lastPublishedKeyboardModelCatalog = catalog
         try? store.saveKeyboardModelCatalog(catalog)
     }
 
@@ -5811,7 +5862,6 @@ final class DictationCoordinator {
                             }
                             transitionKeyboardSession(.requestFinished)
                             try? store.clearKeyboardRuntimeStatus()
-                            try? await Task.sleep(for: .milliseconds(150))
                         }
                         try validateStartup()
                         if usesPersistentKeyboardSession {
@@ -6148,7 +6198,7 @@ final class DictationCoordinator {
                 activeSession = nil
                 transitionKeyboardSession(.requestFinished)
                 statusText = "Ready"
-                refreshHistory()
+                requestHistoryRefresh()
                 saveKeyboardRuntimeStatus(
                     isActive: canStartKeyboardRequestsInBackground,
                     activeRequestID: nil,
@@ -6644,7 +6694,7 @@ final class DictationCoordinator {
                 try store.clearPendingRequest(matching: request.id)
                 trace.reach(.completed)
                 trace.finish(.saved)
-                refreshHistory()
+                requestHistoryRefresh()
                 lastTranscript = text
                 activeRequest = nil
                 activeSession = nil
@@ -6760,7 +6810,7 @@ final class DictationCoordinator {
                 realtimeDictationCommittedText = ""
                 clearKeyboardLiveTranscript()
                 statusText = error.localizedDescription
-                refreshHistory()
+                requestHistoryRefresh()
                 AppTelemetry.failure(
                     "dictation_failed",
                     domain: .transcription,
@@ -6883,7 +6933,6 @@ final class DictationCoordinator {
                 }
                 transitionKeyboardSession(.requestFinished)
                 try? store.clearKeyboardRuntimeStatus()
-                try? await Task.sleep(for: .milliseconds(150))
             }
 
             try ensureMeetingLifecycleActive(sessionID: session.id)
@@ -6964,7 +7013,7 @@ final class DictationCoordinator {
             }
             startMeetingMetering()
             prewarmModelIfNeeded(.meetingRecording)
-            refreshHistory()
+            requestHistoryRefresh()
             AppTelemetry.signal("meeting_recording_started")
             if requiresLiveActivity {
                 // The Action Button intent returns this activity's identifier once
@@ -7069,7 +7118,7 @@ final class DictationCoordinator {
             }
             activeSession = nil
             meetingStatusText = failed?.errorMessage ?? "Meeting recovery failed"
-            refreshHistory()
+            requestHistoryRefresh()
             return failed != nil
         }
 
@@ -7094,10 +7143,10 @@ final class DictationCoordinator {
             queued = nil
         }
         guard let queued else {
-            refreshHistory()
+            requestHistoryRefresh()
             return false
         }
-        refreshHistory()
+        requestHistoryRefresh()
         AppTelemetry.signal("meeting_recording_recovered_for_transcription")
         transcribeSession(queued)
         return true
@@ -7204,7 +7253,7 @@ final class DictationCoordinator {
         try? store.deleteRecordingSession(id: latestSession.id)
         recordingSessions.removeAll { $0.id == latestSession.id }
         finishMeetingLifecycle(sessionID: latestSession.id)
-        refreshHistory()
+        requestHistoryRefresh()
         Task {
             await liveActivityController.end(
                 phase: "Discarded",
@@ -7261,12 +7310,12 @@ final class DictationCoordinator {
             ) else {
                 cleanupMeetingChunks(cancelTasks: true)
                 finishMeetingLifecycle(sessionID: session.id)
-                refreshHistory()
+                requestHistoryRefresh()
                 return
             }
             activeSession = queuedSession
             finishMeetingLifecycle(sessionID: session.id)
-            refreshHistory()
+            requestHistoryRefresh()
             Task {
                 await liveActivityController.end(
                     phase: "Stopped",
@@ -7300,7 +7349,7 @@ final class DictationCoordinator {
             meetingStatusText = error.localizedDescription
             cleanupMeetingChunks(cancelTasks: true)
             finishMeetingLifecycle(sessionID: session.id)
-            refreshHistory()
+            requestHistoryRefresh()
             Task {
                 await liveActivityController.end(
                     phase: "Stopped",
@@ -7470,7 +7519,7 @@ final class DictationCoordinator {
                     "chunked": "true"
                 ])
                 finishMeetingLifecycle(sessionID: session.id)
-                refreshHistory()
+                requestHistoryRefresh()
             } catch is CancellationError {
                 if activeSession?.id == session.id {
                     activeSession = nil
@@ -7480,12 +7529,12 @@ final class DictationCoordinator {
                 }
                 cleanupMeetingChunks()
                 meetingStatusText = "Ready"
-                refreshHistory()
+                requestHistoryRefresh()
             } catch {
                 guard isCurrentMeetingLifecycle(sessionID: session.id, operationID: operationID) else {
                     cleanupMeetingChunks()
                     meetingStatusText = "Ready"
-                    refreshHistory()
+                    requestHistoryRefresh()
                     return
                 }
 
@@ -7517,7 +7566,7 @@ final class DictationCoordinator {
                     ]
                 )
                 finishMeetingLifecycle(sessionID: session.id)
-                refreshHistory()
+                requestHistoryRefresh()
             }
         }
         setMeetingFinalizationTask(task, sessionID: initialSession.id)
@@ -7637,7 +7686,7 @@ final class DictationCoordinator {
                 saved = true
                 try AudioImportInbox.remove(item)
                 refreshAudioImports()
-                refreshHistory()
+                requestHistoryRefresh()
                 transcribeImportedSession(session)
                 audioImportNavigationID = session.id
             } catch is CancellationError {
@@ -7704,7 +7753,7 @@ final class DictationCoordinator {
             return
         }
         activeSession = session
-        refreshHistory()
+        requestHistoryRefresh()
         meetingStatusText = "Transcribing"
         if useStreamingChunks {
             finalizeStreamingMeeting(session, operationID: operationID)
@@ -7757,7 +7806,7 @@ final class DictationCoordinator {
                         parameters: ["engine": self.engine.identifier]
                     )
                     self.finishMeetingLifecycle(sessionID: session.id)
-                    self.refreshHistory()
+                    self.requestHistoryRefresh()
                 } operation: { [engine] progress in
                     try await engine.transcribeDetailed(audioURL: audioURL, progress: progress)
                 }
@@ -7807,7 +7856,7 @@ final class DictationCoordinator {
                     "summarized": finalTranscript.transcript.summaryState == .completed ? "true" : "false"
                 ])
                 finishMeetingLifecycle(sessionID: session.id)
-                refreshHistory()
+                requestHistoryRefresh()
             } catch is CancellationError {
                 if activeSession?.id == session.id {
                     activeSession = nil
@@ -7816,7 +7865,7 @@ final class DictationCoordinator {
                     finishMeetingLifecycle(sessionID: session.id)
                 }
                 meetingStatusText = "Ready"
-                refreshHistory()
+                requestHistoryRefresh()
             } catch {
                 guard isCurrentMeetingLifecycle(sessionID: session.id, operationID: operationID) else { return }
                 _ = try? store.transitionMeetingSession(
@@ -7843,7 +7892,7 @@ final class DictationCoordinator {
                     parameters: ["engine": engine.identifier]
                 )
                 finishMeetingLifecycle(sessionID: session.id)
-                refreshHistory()
+                requestHistoryRefresh()
             }
         }
         setMeetingFinalizationTask(task, sessionID: session.id)
@@ -8002,7 +8051,7 @@ final class DictationCoordinator {
         meetingVadController = nil
         meetingStatusText = "Ready"
         finishMeetingLifecycle(sessionID: session.id)
-        refreshHistory()
+        requestHistoryRefresh()
     }
 
     private func startMetering(update: @escaping @MainActor (Double) -> Void) {
@@ -8220,16 +8269,6 @@ final class DictationCoordinator {
         session.audioFileName = nil
     }
 
-    private func clearMissingRetainedAudioReference(for session: inout RecordingSession) {
-        guard session.keepsAudioRecording,
-              let audioFileName = session.audioFileName,
-              let audioURL = try? store.audioFileURL(fileName: audioFileName),
-              !FileManager.default.fileExists(atPath: audioURL.path)
-        else { return }
-
-        session.audioFileName = nil
-    }
-
     private func discardAudio(for session: inout RecordingSession) {
         guard let audioFileName = session.audioFileName else { return }
         // The reference is only cleared once the file is actually gone.
@@ -8422,7 +8461,7 @@ final class DictationCoordinator {
                 case .modelSelectionRequested:
                     self.processPendingKeyboardModelSelection()
                 case .resultChanged:
-                    self.refreshInlineKeyboardHistory()
+                    self.requestHistoryRefresh()
                     // A keyboard result saved after the foreground check
                     // would otherwise wait for the next upload trigger.
                     if (try? self.store.hasTextRecordsNeedingSync()) == true {
@@ -8552,7 +8591,6 @@ final class DictationCoordinator {
                 return true
             }
             keyboardSessionKeeper.stop(deactivateSession: false)
-            try? await Task.sleep(for: .milliseconds(150))
         }
 
         guard generation == keyboardMicSession.generation else { return false }
@@ -8944,7 +8982,7 @@ final class DictationCoordinator {
         cleanupMeetingChunks(cancelTasks: true)
         finishMeetingLifecycle(sessionID: sessionID)
         meetingStatusText = recovered?.errorMessage ?? "Processing paused"
-        refreshHistory()
+        requestHistoryRefresh()
         AppTelemetry.signal("meeting_transcription_deferred", parameters: [
             "reason": "background_time_expired",
         ])

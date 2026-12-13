@@ -641,41 +641,6 @@ struct OnboardingView: View {
     }
 
     @ViewBuilder
-    private var modelProgress: some View {
-        switch coordinator.modelPreparation.phase {
-        case .idle:
-            EmptyView()
-        case .downloading:
-            if let progress = coordinator.modelPreparation.progress {
-                VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-                    ProgressView(value: progress, total: 1)
-                    Text("\(Int((progress * 100).rounded()))% complete")
-                        .font(MuesliTheme.caption())
-                        .foregroundStyle(MuesliTheme.textTertiary)
-                }
-            }
-        case .preparing:
-            VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-                IndeterminatePreparationBar()
-                    .frame(height: 7)
-                RotatingPreparationHint(messages: [
-                    "Compiling CoreML assets for this device.",
-                    "First launch takes longer; later voice notes start faster.",
-                    "Audio and transcripts stay on device."
-                ])
-            }
-        case .ready:
-            Label("Ready for voice notes", systemImage: "checkmark.circle.fill")
-                .font(MuesliTheme.captionMedium())
-                .foregroundStyle(MuesliTheme.success)
-        case .failed:
-            Label("Model setup needs another try", systemImage: "exclamationmark.triangle.fill")
-                .font(MuesliTheme.captionMedium())
-                .foregroundStyle(MuesliTheme.destructive)
-        }
-    }
-
-    @ViewBuilder
     private var modelBackgroundHint: some View {
         switch coordinator.modelPreparation.phase {
         case .downloading, .preparing:
@@ -1295,7 +1260,6 @@ struct OnboardingView: View {
         microphoneAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     }
 
-
     private func requestMicrophonePermission() {
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             Task { @MainActor in
@@ -1862,7 +1826,6 @@ private struct RotatingPreparationHint: View {
             }
     }
 }
-
 
 /// A granted permission settles into a quiet outline; one still needed is
 /// tinted glass.

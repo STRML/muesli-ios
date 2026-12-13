@@ -1,0 +1,141 @@
+import XCTest
+@testable import Muesli
+
+/// The app catches up after a save by refreshing its history. A burst of saves used to open SQLite and
+/// decode the whole history once per save on the main actor; these pin the coalescing, the follow-up read
+/// for a save that lands mid-read, and that an unchanged history is not republished.
+@MainActor
+final class HistoryRefreshTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("history-refresh-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private var store: Muesli.SharedStore { Muesli.SharedStore(containerURL: directory) }
+
+    func testBurstOfSaveRefreshesReadsTheHistoryOnce() async throws {
+        let coordinator = DictationCoordinator(store: store)
+        let counter = ReadCounter()
+        let only = snapshot([result("One note", at: 1)])
+        coordinator.historySnapshotLoader = {
+            counter.bump()
+            return only
+        }
+
+        for _ in 0..<25 { coordinator.requestHistoryRefresh() }
+        await waitUntil { coordinator.dictationHistory.count == 1 }
+
+        XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["One note"])
+        XCTAssertEqual(counter.count, 1, "25 back-to-back refreshes must cost one history read")
+    }
+
+    func testSaveDuringAnInFlightReadTriggersOneMoreRead() async throws {
+        let coordinator = DictationCoordinator(store: store)
+        let counter = ReadCounter()
+        let started = ReadGate()
+        let release = ReadGate()
+        let first = snapshot([result("One note", at: 1)])
+        let second = snapshot([result("Two notes", at: 2), result("One note", at: 1)])
+        coordinator.historySnapshotLoader = {
+            let read = counter.bump()
+            if read == 1 {
+                started.open()
+                release.wait()
+            }
+            return read == 1 ? first : second
+        }
+
+        coordinator.requestHistoryRefresh()
+        await started.waitAsync()
+        coordinator.requestHistoryRefresh()
+        release.open()
+        await waitUntil { coordinator.dictationHistory.count == 2 }
+
+        XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["Two notes", "One note"])
+        XCTAssertEqual(counter.count, 2)
+    }
+
+    func testNoOpRefreshKeepsThePublishedHistoryAndRevision() throws {
+        try store.saveResult(result("Saved note", at: 10))
+        let coordinator = DictationCoordinator(store: store)
+        let revision = coordinator.voiceNoteHistoryPresentation.revision
+        let bufferBefore = coordinator.dictationHistory.withUnsafeBufferPointer { $0.baseAddress }
+
+        coordinator.refreshHistory()
+        coordinator.refreshHistory()
+
+        let bufferAfter = coordinator.dictationHistory.withUnsafeBufferPointer { $0.baseAddress }
+        XCTAssertEqual(coordinator.dictationHistory.map(\.text), ["Saved note"])
+        XCTAssertEqual(bufferBefore, bufferAfter, "an unchanged history must not be reallocated")
+        XCTAssertEqual(coordinator.voiceNoteHistoryPresentation.revision, revision)
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool, timeout: TimeInterval = 2) async {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private func result(_ text: String, at offset: TimeInterval) -> Muesli.DictationResult {
+        Muesli.DictationResult(
+            requestID: UUID(),
+            text: text,
+            createdAt: Date(timeIntervalSinceReferenceDate: offset),
+            engineIdentifier: "test"
+        )
+    }
+
+    private func snapshot(_ history: [Muesli.DictationResult]) -> Muesli.SharedStoreHistorySnapshot {
+        Muesli.SharedStoreHistorySnapshot(
+            deletedResultSessionIDs: [],
+            history: history,
+            sessions: [],
+            transcripts: []
+        )
+    }
+}
+
+private final class ReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
+    }
+
+    @discardableResult
+    func bump() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        reads += 1
+        return reads
+    }
+}
+
+/// Holds the first history read open so the test can save while it is in flight.
+private final class ReadGate: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    func wait() { semaphore.wait() }
+    func open() { semaphore.signal() }
+
+    func waitAsync() async {
+        while !tryWait() {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private func tryWait() -> Bool {
+        semaphore.wait(timeout: .now()) == .success
+    }
+}

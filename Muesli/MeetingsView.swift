@@ -784,27 +784,6 @@ private enum MeetingSortOrder: String, CaseIterable, Identifiable {
     }
 }
 
-private struct MeetingRowBadge: View {
-    let title: String
-    let systemImage: String
-    let tint: Color
-
-    var body: some View {
-        Label(title, systemImage: systemImage)
-            .font(MuesliTheme.captionMedium())
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .padding(.horizontal, MuesliTheme.spacing8)
-            .frame(height: 26)
-            .background(tint.opacity(0.10))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(tint.opacity(0.20), lineWidth: 1)
-            )
-    }
-}
-
 private struct MeetingPanel<Content: View>: View {
     var tint: Color? = nil
     var isProminent = false

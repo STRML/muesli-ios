@@ -103,7 +103,7 @@ struct MuesliApp: App {
                         #endif
                     }
                     if phase == .active, !isUITesting {
-                        coordinator.refreshInlineKeyboardHistory()
+                        coordinator.requestHistoryRefresh()
                         coordinator.reconcileKeyboardMicActivity()
                         coordinator.reconcileMeetingRuntime(reason: "foreground")
                         coordinator.prewarmModelIfNeeded(.foreground)

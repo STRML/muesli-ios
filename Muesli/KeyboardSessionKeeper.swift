@@ -36,6 +36,8 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private let lock = NSLock()
+    private let readinessLock = NSLock()
+    private var readinessWaiters: [CheckedContinuation<Void, Never>] = []
     private let fileWriteQueue = DispatchQueue(label: "com.muesli.keyboardSessionKeeper.fileWrite")
     private var state = FileState()
     private var converter: AVAudioConverter?
@@ -299,6 +301,7 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         state.latestPowerDB = -160
         state.lastInputBufferAt = nil
         lock.unlock()
+        signalReadiness()
 
         if deactivateSession {
             AudioInputRouteManager.deactivate()
@@ -312,15 +315,49 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         return value
     }
 
+    /// Waits for the engine to accept a start command instead of polling for it: a hot-mic start
+    /// command used to wait up to 50 ms past the moment the engine was ready.
     func waitUntilCanAcceptStartCommand(timeout: TimeInterval = 1.5) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if canAcceptStartCommand {
+        if canAcceptStartCommand { return true }
+        let becameReady = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { [self] in
+                await awaitReadinessSignal()
                 return true
             }
-            try? await Task.sleep(for: .milliseconds(50))
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeout))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
         }
-        return canAcceptStartCommand
+        return becameReady && canAcceptStartCommand
+    }
+
+    private func awaitReadinessSignal() async {
+        while !canAcceptStartCommand {
+            await withCheckedContinuation { continuation in
+                readinessLock.lock()
+                if canAcceptStartCommand {
+                    readinessLock.unlock()
+                    continuation.resume()
+                    return
+                }
+                readinessWaiters.append(continuation)
+                readinessLock.unlock()
+            }
+        }
+    }
+
+    /// Only a ready engine is news. A stop leaves the waiter to its timeout, as polling did.
+    private func signalReadiness() {
+        guard canAcceptStartCommand else { return }
+        readinessLock.lock()
+        let waiters = readinessWaiters
+        readinessWaiters.removeAll()
+        readinessLock.unlock()
+        for waiter in waiters { waiter.resume() }
     }
 
     private func handle(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
@@ -534,6 +571,7 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         lock.lock()
         tapInstalled = installed
         lock.unlock()
+        signalReadiness()
     }
 
     private func setEngineStarting(_ starting: Bool) {
@@ -547,6 +585,7 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         isStarting = false
         isEngineRunning = running
         lock.unlock()
+        signalReadiness()
     }
 
     private static func makeTargetFormat() throws -> AVAudioFormat {
