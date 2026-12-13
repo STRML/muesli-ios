@@ -84,6 +84,11 @@ protocol InKeyboardModelTranscribing: AnyObject {
     /// Loaded, or loading: a recording can rely on it either way, because
     /// `transcribe` waits for a load in progress.
     var canTranscribe: Bool { get }
+    /// True when a local model can be loaded lazily when dictation starts, without paying CoreML CPU/RAM on
+    /// pure-typing keyboard opens.
+    var canPrepareOnDemand: Bool { get }
+    /// Begins loading the local model asynchronously if not already loaded or loading.
+    func prepareIfPossible()
     /// Still loading (compiling the first time, otherwise a warm load).
     var isPreparing: Bool { get }
     var displayName: String? { get }
@@ -99,6 +104,8 @@ protocol InKeyboardModelTranscribing: AnyObject {
 }
 
 extension InKeyboardModelTranscribing {
+    var canPrepareOnDemand: Bool { false }
+    func prepareIfPossible() {}
     var maximumAudioSeconds: Double { KeyboardSpeechModel.maximumDurationSeconds }
     func hasRoomToTranscribe(seconds: Double) -> Bool { true }
 }
@@ -195,11 +202,26 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         guard hasFullAccess else { return .needsFullAccess }
         guard AVAudioApplication.shared.recordPermission == .granted else { return .needsMicrophonePermission }
         if model?.canTranscribe != true {
-            // Without the keyboard model, Apple Speech must be usable.
-            guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return .needsSpeechPermission }
-            guard let recognizer else { return .recognizerUnavailable }
-            guard recognizer.supportsOnDeviceRecognition else { return .onDeviceRecognitionUnsupported }
-            guard recognizer.isAvailable else { return .recognizerUnavailable }
+            // Check Apple Speech in-memory first (zero disk/SQLite I/O); only check lazy local-model
+            // readiness when Apple Speech itself is unavailable.
+            let appleReady: Bool
+            let appleFailure: InKeyboardDictationAvailability?
+            if SFSpeechRecognizer.authorizationStatus() != .authorized {
+                (appleReady, appleFailure) = (false, .needsSpeechPermission)
+            } else if let recognizer {
+                if !recognizer.supportsOnDeviceRecognition {
+                    (appleReady, appleFailure) = (false, .onDeviceRecognitionUnsupported)
+                } else if !recognizer.isAvailable {
+                    (appleReady, appleFailure) = (false, .recognizerUnavailable)
+                } else {
+                    (appleReady, appleFailure) = (true, nil)
+                }
+            } else {
+                (appleReady, appleFailure) = (false, .recognizerUnavailable)
+            }
+            if !appleReady, model?.canPrepareOnDemand != true {
+                return appleFailure ?? .recognizerUnavailable
+            }
         }
         guard capture.isReady else { return .captureNotReady }
         guard !captureStartFailed else { return .captureFailed }
@@ -208,6 +230,11 @@ final class InKeyboardDictationSession: InKeyboardDictating {
 
     func start(handlers: InKeyboardDictationHandlers) -> Bool {
         guard self.handlers == nil, capture.isReady, !captureStartFailed else { return false }
+        // Lazily load the on-device speech model only when the user actually starts dictating,
+        // keeping pure typing opens at zero CoreML CPU/ANE/RAM cost.
+        if model?.canTranscribe != true {
+            model?.prepareIfPossible()
+        }
         let usesModel = model?.canTranscribe == true
         let appleRecognizer = Self.usableAppleRecognizer(preferred: preferredRecognizer, fallback: fallbackRecognizer)
         guard usesModel || appleRecognizer != nil else { return false }

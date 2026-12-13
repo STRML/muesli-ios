@@ -11,11 +11,12 @@ enum TypingCommonTypos {
     static let table: [String: String] = [
         // Contraction typos (UITextChecker drops apostrophe candidates in TypingCandidatePool).
         "dosent": "doesn't", "doesent": "doesn't",
-        "didint": "didn't", "dint": "didn't",
+        "didint": "didn't", "dint": "didn't", "didtn": "didn't",
         "havnt": "haven't",
-        "coudnt": "couldn't", "couldent": "couldn't",
-        "woudnt": "wouldn't", "wouldent": "wouldn't",
-        "shoudnt": "shouldn't", "shouldent": "shouldn't",
+        "coudnt": "couldn't", "couldent": "couldn't", "coudlnt": "couldn't",
+        "woudnt": "wouldn't", "wouldent": "wouldn't", "woudlnt": "wouldn't",
+        "shoudnt": "shouldn't", "shouldent": "shouldn't", "shoudlnt": "shouldn't",
+        "dontt": "don't", "cantt": "can't", "wontt": "won't",
         // Missing-space common pairs (native iOS fixes these automatically).
         "alot": "a lot", "inthe": "in the", "tothe": "to the", "ofthe": "of the",
         "onthe": "on the", "forthe": "for the", "atthe": "at the", "andthe": "and the",
@@ -24,9 +25,14 @@ enum TypingCommonTypos {
         "thankyou": "thank you", "ofcourse": "of course", "atleast": "at least",
         "incase": "in case", "infact": "in fact",
         // Unambiguous high-frequency English misspellings where UITextChecker is ambiguous, cold, or wrong.
-        "teh": "the", "hte": "the", "adn": "and", "nad": "and", "wiht": "with", "thier": "their",
-        "taht": "that", "waht": "what", "jsut": "just", "yuo": "you",
+        "teh": "the", "hte": "the", "thw": "the", "tje": "the", "rhe": "the",
+        "adn": "and", "nad": "and", "wiht": "with", "thier": "their",
+        "taht": "that", "waht": "what", "jsut": "just", "yuo": "you", "yoi": "you", "yoy": "you", "fkr": "for",
         "thsi": "this", "htis": "this", "tihs": "this",
+        "helo": "hello", "thnk": "think", "abot": "about", "becuse": "because",
+        "woud": "would", "shoud": "should", "coud": "could", "peopl": "people",
+        "keybord": "keyboard", "mornng": "morning", "messge": "message",
+        "yesterdy": "yesterday", "beutiful": "beautiful",
         "thougth": "thought", "heigth": "height", "freind": "friend", "beleive": "believe",
         "wierd": "weird", "yeild": "yield", "togehter": "together", "wokring": "working",
         "questoin": "question", "chnage": "change", "knwo": "know", "tiem": "time",

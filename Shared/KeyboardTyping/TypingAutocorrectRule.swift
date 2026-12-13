@@ -36,9 +36,9 @@ struct TypingAutocorrectTuning: Sendable, Equatable {
     /// and a three-letter word only takes a swap of two letters that makes one of the most used words ("teh" for
     /// "the"; "cto" for "cot" is not a typo): "npm" and "faq" are not typos, and "wel"
     /// for "well" and "ide" for "idea" cost more wrong fixes than they gain (measured on the generated corpus).
-    var budgetFourOrFive = 1.0
-    var budgetSixOrSeven = 1.0
-    var budgetEightOrMore = 1.3
+    var budgetFourOrFive = 1.15
+    var budgetSixOrSeven = 1.25
+    var budgetEightOrMore = 1.35
 
     /// The same budgets when the checker offers exactly one candidate: with no runner-up to confuse it with, the
     /// only risk is the edit itself ("truely" for "truly" costs 1.4). Three-letter words are unchanged.
@@ -55,13 +55,13 @@ struct TypingAutocorrectTuning: Sendable, Equatable {
     var usageDepth = 2
 
     /// What the checker's own ranking adds: per place down its guesses, and for a word it did not guess.
-    var guessStepPerPosition = 0.0
+    var guessStepPerPosition = 0.18
     var notGuessed = 1.0
 
     /// The best score may be at most this.
     var maximumScore = 2.2
     /// The best must beat the second best by this much, plus `marginPerExtraCost` for each unit of cost over one.
-    var margin = 0.6
+    var margin = 0.15
     var marginPerExtraCost = 0.0
 
     func budget(forWordLength length: Int, soleCandidate: Bool = false) -> Double {

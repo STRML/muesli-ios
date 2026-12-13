@@ -19,7 +19,6 @@ struct KeyboardRootView: View {
             switch controller.surface {
             case .type:
                 KeyboardTypePage(controller: controller)
-                    .padding(.horizontal, MuesliTheme.spacing8 - KeyboardTypePage.sideBleed)
                     .padding(.top, CGFloat(TypingMetrics.topInset))
                     .padding(.bottom, CGFloat(TypingMetrics.bottomInset))
             case .dictate:

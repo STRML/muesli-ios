@@ -110,11 +110,12 @@ final class TypingAutocorrectDiagnosticsTests: XCTestCase {
         XCTAssertEqual(declines.first?["completions_empty"], "false")
     }
 
-    /// "wich" to "which" and to "witch" each insert one letter, 0.6. The checker lists both (which first, then
-    /// witch), so the scores are 0.6 and 0.605 (0.005 per place down the list). The gap 0.005 < margin 0.6.
-
+    /// "wich" to "witch" (guess 0, listed under "wi" -> 0.6 + 0.1 = 0.7) vs "which" (guess 1, listed under "w" ->
+    /// 0.6 + 0.18 = 0.78). The gap 0.08 < margin 0.15, so the decision is declined on margin.
     func testTwoGuessesTooCloseToCall() {
-        flag("wich", guesses: ["which", "witch"])
+        flag("wich", guesses: ["witch", "which"], listed: false)
+        checker.completionTable["w"] = ["which"]
+        checker.completionTable["wi"] = ["witch"]
         XCTAssertNil(finish("wich"))
         assertOneDecline("margin")
     }
@@ -204,12 +205,13 @@ final class TypingAutocorrectDiagnosticsTests: XCTestCase {
         XCTAssertEqual(declines.first?["boundary"], "space")
     }
 
-    /// "w" has no completions but "wh" and "wi" list the guesses, so usage is available. "which" and "witch" cost
-    /// 0.6 each plus 0.1 for being listed under the second letter: 0.7 and 0.7, a gap of 0 < margin 0.6.
+    /// "w" has no completions but "wh" and "wi" list the guesses, so usage is available. With "witch" at guess 0
+    /// (listed under "wi" at pos 17 -> 0.6 + 0.1 + 0.085 = 0.785) and "which" at guess 1 (listed under "wh" at
+    /// pos 0 -> 0.6 + 0.1 + 0.18 = 0.88), the gap 0.095 < margin 0.15 and completions are not empty.
     func testUsageListedUnderTheSecondLetterIsNotUnavailable() {
-        flag("wich", guesses: ["which", "witch"], listed: false)
+        flag("wich", guesses: ["witch", "which"], listed: false)
         checker.completionTable["wh"] = ["which"]
-        checker.completionTable["wi"] = ["witch"]
+        checker.completionTable["wi"] = Array(repeating: "wisp", count: 17) + ["witch"]
         XCTAssertNil(finish("wich"))
         assertOneDecline("margin")
         XCTAssertEqual(declines.first?["completions_empty"], "false")

@@ -40,6 +40,8 @@ protocol TypingWordCompletionHandling: AnyObject {
     /// Return a plan to replace the word before the boundary is typed, or nil to leave it alone. A plan that
     /// carries `undo` is taken back by the next backspace.
     func wordCompleted(_ event: TypingWordCompletedEvent) -> TypingEditPlan?
+    /// Read-only preview of what Space will replace `word` with, so the strip's highlighted pill matches Space.
+    func previewCorrection(forPartial word: String, contextBefore: String?) -> String?
     /// The user took a replacement back (backspace, or a tap on the original in the strip).
     func replacementWasRejected(_ undo: TypingReplacementUndo)
     /// False when the handler would not look at a word right now (the setting is off, or the field forbids
@@ -49,6 +51,7 @@ protocol TypingWordCompletionHandling: AnyObject {
 
 extension TypingWordCompletionHandling {
     var isCorrecting: Bool { true }
+    func previewCorrection(forPartial word: String, contextBefore: String?) -> String? { nil }
     func replacementWasRejected(_ undo: TypingReplacementUndo) {}
 }
 
@@ -57,6 +60,9 @@ struct TypingState: Sendable, Equatable {
     var shift: TypingShiftState = .off
     var traits = TypingTraits()
     var suggestions: [TypingSuggestion] = []
+    /// The `TypingSuggestion.id` that pressing Space will automatically accept right now, or nil when Space will
+    /// keep the typed word as-is.
+    var autoAcceptSuggestionID: String?
     /// Dimmed, never disabled: a host that hides its text from us must still be able to send.
     var isReturnEnabled = true
 
@@ -162,6 +168,8 @@ final class TypingEngine {
         let suggestionsSuspended: Bool
         let documentIdentifier: UUID?
         let sourceGeneration: UInt64
+        let isCorrecting: Bool
+        let typedWord: String
     }
 
     private var lastRefreshKey: RefreshKey?
@@ -263,6 +271,7 @@ final class TypingEngine {
             document.deleteBackward()
             document.insert(". ")
             machine.didInsertCharacter()
+            returnToLettersAfterSpaceIfNeeded()
             refresh()
             return
         }
@@ -280,6 +289,7 @@ final class TypingEngine {
         resetTypedWord()
         document.insert(" ")
         machine.didInsertCharacter()
+        returnToLettersAfterSpaceIfNeeded()
         if eligibleForPeriod {
             canDoubleSpacePeriod = true
             lastSpaceAt = timestamp
@@ -287,6 +297,14 @@ final class TypingEngine {
             clearDoubleSpacePeriod()
         }
         refresh()
+    }
+
+    /// Native iOS behavior: hitting Space on the numbers or symbols page returns to letters automatically
+    /// (except in numeric-only fields whose home page is numbers).
+    private func returnToLettersAfterSpaceIfNeeded() {
+        guard state.page != .letters, state.traits.variant != .numeric else { return }
+        state.page = .letters
+        lastAutocapKey = nil
     }
 
     func tapReturn() {
@@ -624,25 +642,29 @@ final class TypingEngine {
             // A secure field is never read. iOS shows the system keyboard there; this only guards late traits.
             snapshot = nil
             lastRefreshKey = nil
-            publish(suggestions: [], isReturnEnabled: true)
+            publish(suggestions: [], autoAcceptSuggestionID: nil, isReturnEnabled: true)
             return
         }
 
         let host = context ?? HostContext(before: document.contextBefore, after: document.contextAfter)
         updateAutocapitalization(before: host.before)
         let hasSelection = completedWord.map { _ in !(document.selectedText ?? "").isEmpty }
+        let isCorrecting = completionHandler?.isCorrecting ?? false
         let key = RefreshKey(
             before: host.before, after: host.after, page: state.page, traits: traits,
             shift: machine.state, pendingUndo: pendingUndo, completedWord: completedWord,
             hasSelection: hasSelection, suggestionsSuspended: suggestionsSuspended,
             documentIdentifier: knownDocumentID,
-            sourceGeneration: suggestionSource.sourceGeneration
+            sourceGeneration: suggestionSource.sourceGeneration,
+            isCorrecting: isCorrecting,
+            typedWord: typedWord
         )
         // The host echoes the context it already gave us after a keystroke; the strip is current already.
         guard key != lastRefreshKey else { return }
         lastRefreshKey = key
 
         var suggestions: [TypingSuggestion] = []
+        var autoAcceptID: String?
         snapshot = nil
         if traits.allowsSuggestions, !suggestionsSuspended, let undo = pendingUndo {
             // Right after a correction there is no partial word; the strip offers the original, in quotes.
@@ -651,6 +673,14 @@ final class TypingEngine {
             let word = TypingWordExtractor.word(before: host.before, after: host.after)
             if case .partial(let partial) = word {
                 suggestions = suggestionSource.suggestions(forPartial: partial)
+                if !suggestions.isEmpty,
+                   isCorrecting,
+                   partial == TypingWordExtractor.withoutLeadingJoiners(typedWord),
+                   let predicted = completionHandler?.previewCorrection(forPartial: partial, contextBefore: host.before) {
+                    let merged = Self.applyingAutoAccept(predicted, to: suggestions, partial: partial)
+                    suggestions = merged.suggestions
+                    autoAcceptID = merged.autoAcceptID
+                }
                 snapshot = SuggestionSnapshot(target: .partial(partial), documentIdentifier: document.documentIdentifier)
             } else if let completed = completedWordBeforeCursor(before: host.before, hasSelection: hasSelection == true) {
                 suggestions = suggestionSource.corrections(forCompletedWord: completed.word)
@@ -659,7 +689,38 @@ final class TypingEngine {
                 }
             }
         }
-        publish(suggestions: suggestions, isReturnEnabled: returnIsEnabled(before: host.before, after: host.after))
+        publish(
+            suggestions: suggestions,
+            autoAcceptSuggestionID: autoAcceptID,
+            isReturnEnabled: returnIsEnabled(before: host.before, after: host.after)
+        )
+    }
+
+    /// Ensures the exact Space-bar correction appears in the strip alongside `"partial"` verbatim and returns its id.
+    private static func applyingAutoAccept(
+        _ predicted: String,
+        to suggestions: [TypingSuggestion],
+        partial: String
+    ) -> (suggestions: [TypingSuggestion], autoAcceptID: String) {
+        let predictedLower = predicted.lowercased()
+        let verbatim = suggestions.first(where: { $0.kind == .verbatim })
+            ?? TypingSuggestion(text: partial, kind: .verbatim)
+        let primary: TypingSuggestion
+        if let existing = suggestions.first(where: { $0.kind != .verbatim && $0.text == predicted }) {
+            primary = existing
+        } else if let existing = suggestions.first(where: { $0.kind != .verbatim && $0.text.lowercased() == predictedLower }) {
+            primary = TypingSuggestion(text: predicted, kind: existing.kind)
+        } else {
+            primary = TypingSuggestion(text: predicted, kind: .correction)
+        }
+        let others = suggestions.filter {
+            $0.kind != .verbatim && $0.text.lowercased() != predictedLower
+        }
+        var arranged: [TypingSuggestion] = [verbatim, primary]
+        if let third = others.first {
+            arranged.append(third)
+        }
+        return (arranged, primary.id)
     }
 
     private func noteDocumentIdentity() {
@@ -694,10 +755,11 @@ final class TypingEngine {
         return !(after ?? "").isEmpty
     }
 
-    private func publish(suggestions: [TypingSuggestion], isReturnEnabled: Bool) {
+    private func publish(suggestions: [TypingSuggestion], autoAcceptSuggestionID: String?, isReturnEnabled: Bool) {
         var next = state
         next.shift = machine.state
         next.suggestions = suggestions
+        next.autoAcceptSuggestionID = autoAcceptSuggestionID
         next.isReturnEnabled = isReturnEnabled
         state = next
         guard next != published else { return }

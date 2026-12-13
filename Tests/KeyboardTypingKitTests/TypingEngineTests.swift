@@ -680,4 +680,33 @@ final class TypingEngineTests: XCTestCase {
 
         XCTAssertEqual(document.before, "say the ")
     }
+
+    // MARK: Auto-return from symbols / numbers on Space
+
+    func testSpaceOnNumbersOrSymbolsReturnsToLettersAutomatically() {
+        engine.switchPage(.numbers)
+        engine.type("?")
+        XCTAssertEqual(engine.state.page, .numbers)
+        engine.tapSpace()
+        XCTAssertEqual(engine.state.page, .letters)
+        XCTAssertEqual(document.before, "? ")
+        XCTAssertEqual(engine.state.shift, .once, "sentence punctuation + space re-arms auto-cap on letters")
+
+        engine.switchPage(.symbols)
+        engine.type("#")
+        XCTAssertEqual(engine.state.page, .symbols)
+        engine.tapSpace()
+        XCTAssertEqual(engine.state.page, .letters)
+        XCTAssertEqual(document.before, "? # ")
+    }
+
+    func testSpaceStaysOnNumbersInNumericVariantFields() {
+        var traits = TypingTraits()
+        traits.variant = .numeric
+        engine.apply(traits: traits)
+        XCTAssertEqual(engine.state.page, .numbers)
+        engine.type("4")
+        engine.tapSpace()
+        XCTAssertEqual(engine.state.page, .numbers)
+    }
 }

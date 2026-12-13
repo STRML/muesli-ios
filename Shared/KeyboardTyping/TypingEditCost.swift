@@ -10,8 +10,8 @@ struct TypingEditWeights: Sendable, Equatable {
     var substitution = 1.7
     /// The candidate has a letter the user did not type (a dropped letter).
     var insertion = 0.6
-    /// ... and it is a second copy of a neighbouring letter ("tomorow" for "tomorrow").
-    var doubledInsertion = 0.8
+    /// ... and it is a second copy of a neighbouring letter ("tomorow" for "tomorrow", "helo" for "hello").
+    var doubledInsertion = 0.5
     /// The user typed a letter the candidate lacks.
     var deletion = 1.4
     /// ... and it repeats the letter beside it ("thhe").

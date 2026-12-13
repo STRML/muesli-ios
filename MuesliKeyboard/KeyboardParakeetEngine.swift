@@ -29,6 +29,7 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
     }
 
     private var state: State = .idle
+    private var hasRecordedMemoryLimit = false
     /// Fires when the model becomes ready, so Record can stop requiring
     /// Apple Speech.
     var onReady: (() -> Void)?
@@ -45,6 +46,25 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
     }
 
     var canTranscribe: Bool { isReady || isPreparing }
+
+    /// Cheap manifest + memory check without loading CoreML weights, so opening the keyboard to type
+    /// never burns CPU/ANE/RAM while availability still knows a local model can load on mic tap.
+    var canPrepareOnDemand: Bool {
+        if canTranscribe { return true }
+        let limit = Self.measureMemoryLimit()
+        if !hasRecordedMemoryLimit {
+            hasRecordedMemoryLimit = true
+            KeyboardSpeechModel.recordMemoryLimit(limit)
+        }
+        guard KeyboardSpeechModel.canHoldModel(memoryLimit: limit),
+              Self.availableMemory() >= KeyboardSpeechModel.requiredAvailableBytes else { return false }
+        let selected = (try? SharedStore().keyboardModelCatalog())?.selectedRawValue
+        guard let manifest = KeyboardSpeechModel.readManifest(for: selected),
+              KeyboardSpeechModel.modelDirectory(for: manifest.modelID) != nil,
+              !KeyboardSpeechModel.isUnsupported(manifest),
+              !KeyboardSpeechModel.keepsEndingTheKeyboard(manifest: manifest) else { return false }
+        return true
+    }
 
     private var manifest: KeyboardSpeechModel.Manifest? {
         switch state {
@@ -72,7 +92,10 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
     /// model in the background if it fits. Safe to call on every appearance.
     func prepareIfPossible() {
         let limit = Self.measureMemoryLimit()
-        KeyboardSpeechModel.recordMemoryLimit(limit)
+        if !hasRecordedMemoryLimit {
+            hasRecordedMemoryLimit = true
+            KeyboardSpeechModel.recordMemoryLimit(limit)
+        }
 
         // The keyboard's model catalog holds the current pick, including one
         // made in the keyboard that the app has not adopted yet.

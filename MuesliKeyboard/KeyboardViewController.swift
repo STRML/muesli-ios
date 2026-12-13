@@ -31,7 +31,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        MuesliHaptics.prepare()
+        MuesliHaptics.attach(to: view)
 
         // The Record key is this keyboard's dictation. UIKit documents that setting this disables the system
         // dictation key under the keyboard, which when started here runs against ours and leaves both stuck.
@@ -98,6 +98,7 @@ final class KeyboardViewController: UIInputViewController {
             rootView: KeyboardRootView(controller: controller)
         )
         hostingController.sizingOptions = []
+        hostingController.safeAreaRegions = []
         hostingController.view.backgroundColor = .clear
         hostingController.view.isOpaque = false
         self.hostingController = hostingController
@@ -143,9 +144,10 @@ final class KeyboardViewController: UIInputViewController {
         parakeet.onReady = { [weak self] in
             self?.controller.refreshInKeyboardAvailability()
         }
-        parakeet.prepareIfPossible()
         controller.onTranscriptionModelChanged = {
-            KeyboardParakeetEngine.shared.prepareIfPossible()
+            if KeyboardParakeetEngine.shared.canTranscribe {
+                KeyboardParakeetEngine.shared.prepareIfPossible()
+            }
         }
         guard inKeyboardDictation == nil else { return }
         let session = InKeyboardDictationSession(model: parakeet)
@@ -173,11 +175,13 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillAppear(_ animated: Bool) {
+        MuesliHaptics.prepare()
         configureInlineDictation()
         appearanceGuard.beginAppearance()
         // The layout is chosen here, before the launch snapshot is drawn, and nowhere else: a change in Settings
         // shows the next time the keyboard opens. Without Full Access this read fails and the keyboard is Full.
         controller.loadTypingSettings(appliesLayout: true)
+        controller.refreshInKeyboardAvailability()
         controller.isLaunchSettled = false
         controller.defersLiveTyping = true
         controller.prepareInitialPresentationState()
@@ -418,6 +422,7 @@ private extension KeyboardViewController {
             rootView: KeyboardRootView(controller: controller)
         )
         snapshotHost.sizingOptions = []
+        snapshotHost.safeAreaRegions = []
         snapshotHost.view.backgroundColor = .clear
         snapshotHost.view.isOpaque = false
         snapshotHost.view.frame = CGRect(

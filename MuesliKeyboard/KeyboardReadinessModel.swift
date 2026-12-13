@@ -46,6 +46,11 @@ final class KeyboardReadinessModel {
         reload()
     }
 
+    /// The keyboard disappeared: drop any pending checking window so the next appearance never inherits stale state.
+    func endChecking() {
+        checkingStartedAt = nil
+    }
+
     /// Reads the record. A store that cannot be read with Full Access on keeps what was known: the heartbeat ages
     /// out by itself, so the state still becomes `needsApp` on time.
     func reload() {

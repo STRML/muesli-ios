@@ -1806,7 +1806,6 @@ private struct IndeterminatePreparationBar: View {
 private struct RotatingPreparationHint: View {
     let messages: [String]
     @State private var index = 0
-    private let timer = Timer.publish(every: 6, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Text(messages.isEmpty ? "" : messages[index % messages.count])
@@ -1815,14 +1814,16 @@ private struct RotatingPreparationHint: View {
             .lineLimit(2)
             .id(index)
             .transition(.opacity)
-            .onReceive(timer) { _ in
-                guard messages.count > 1 else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    index = (index + 1) % messages.count
-                }
-            }
-            .onChange(of: messages) { _, _ in
+            .task(id: messages) {
                 index = 0
+                guard messages.count > 1 else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(6))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        index = (index + 1) % messages.count
+                    }
+                }
             }
     }
 }

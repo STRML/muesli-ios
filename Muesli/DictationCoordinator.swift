@@ -8163,11 +8163,11 @@ final class DictationCoordinator {
                 // of leaving a 20 Hz orphan task alive for the process lifetime.
                 guard self != nil else { return }
                 let normalized = min(max((readPower() + 50) / 50, 0), 1)
-                // 0.48 at 20 Hz preserves approximately the same response time
-                // as the previous 0.35 smoothing factor at 30 Hz.
-                smoothedLevel = (0.48 * normalized) + (0.52 * smoothedLevel)
+                // 0.62 at 12.5 Hz (80 ms, matching MuesliWaveformLevelThrottle) preserves response feel while
+                // cutting MainActor metering wakeups by 38% vs 20 Hz.
+                smoothedLevel = (0.62 * normalized) + (0.38 * smoothedLevel)
                 update(smoothedLevel)
-                try? await Task.sleep(for: .milliseconds(50))
+                try? await Task.sleep(for: .milliseconds(80))
             }
         }
     }

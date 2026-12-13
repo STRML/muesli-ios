@@ -586,4 +586,42 @@ final class KeyboardReadinessTests: XCTestCase {
         XCTAssertEqual(controller.readinessPresentation, typePage)
         XCTAssertTrue(typePage.needsAttention)
     }
+
+    func testInKeyboardDictationReadyNeverShowsCheckingOrOpenMuesli() throws {
+        // Host app is absent (stale heartbeat), so raw app readiness would be checking -> needsApp(.appNotRunning).
+        try publishApp(age: 60)
+        final class AlwaysAvailableInline: InKeyboardDictating {
+            var holdsModelAudio: Bool { false }
+            func availability(hasFullAccess: Bool) -> InKeyboardDictationAvailability {
+                hasFullAccess ? .available : .needsFullAccess
+            }
+            func start(handlers: InKeyboardDictationHandlers) -> Bool { true }
+            func finish() {}
+            func cancel() {}
+        }
+        controller.inKeyboardDictation = AlwaysAvailableInline()
+        controller.startObservingSharedState(hasOpenAccess: true)
+        defer { controller.stopObservingSharedState() }
+
+        XCTAssertEqual(controller.readiness.state, .ready)
+        XCTAssertFalse(controller.readinessPresentation.needsAttention)
+        XCTAssertNil(controller.readinessPresentation.caption)
+        XCTAssertEqual(controller.readinessPresentation.recordSymbol, "mic.fill")
+        XCTAssertFalse(controller.opensMuesliFromPrimaryButton)
+
+        // Even after checkingWindow expires, in-keyboard dictation stays ready without asking to open Muesli.
+        clock = clock.addingTimeInterval(AppLivenessPolicy.checkingWindow + 2)
+        controller.reevaluateReadiness()
+        XCTAssertEqual(controller.readiness.state, .ready)
+        XCTAssertFalse(controller.readinessPresentation.needsAttention)
+    }
+
+    func testStopObservingClearsPendingCheckingWindow() throws {
+        try publishApp(age: 60)
+        controller.startObservingSharedState(hasOpenAccess: true)
+        XCTAssertEqual(controller.readiness.state, .checking)
+        controller.stopObservingSharedState()
+        controller.prepareInitialPresentationState()
+        XCTAssertEqual(controller.readiness.state, .needsApp(.appNotRunning))
+    }
 }

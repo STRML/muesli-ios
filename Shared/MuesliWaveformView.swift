@@ -79,7 +79,8 @@ struct MuesliInlineWaveformView: View {
     var body: some View {
         Group {
             if isActive && !reduceMotion && refreshDriver.usesTimeline(for: mode) {
-                TimelineView(.animation(minimumInterval: 1.0 / max(framesPerSecond, 1.0))) { timeline in
+                let effectiveFPS = mode == .waiting ? min(framesPerSecond, 15.0) : framesPerSecond
+                TimelineView(.animation(minimumInterval: 1.0 / max(effectiveFPS, 1.0))) { timeline in
                     let elapsed = timeline.date.timeIntervalSinceReferenceDate
                     waveformCanvas(elapsed: elapsed)
                 }
@@ -165,14 +166,9 @@ struct MuesliInlineWaveformView: View {
                     let restingOpacity = mode == .waiting ? 0.82 : 1.0
 
                     context.drawLayer { glow in
-                        glow.addFilter(.blur(radius: 5))
-                        glow.opacity = 0.58 * restingOpacity
+                        glow.addFilter(.blur(radius: 3.5))
+                        glow.opacity = 0.62 * restingOpacity
                         glow.fill(combinedPath, with: gradient)
-                    }
-                    context.drawLayer { bloom in
-                        bloom.addFilter(.blur(radius: 1.5))
-                        bloom.opacity = 0.88 * restingOpacity
-                        bloom.fill(combinedPath, with: gradient)
                     }
                     context.opacity = restingOpacity
                     context.fill(combinedPath, with: gradient)

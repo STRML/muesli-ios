@@ -37,11 +37,36 @@ private final class AutocorrectSwitch {
     var isOn = true
 }
 
+/// The subset of `TypingState` that affects the 4 key rows. Observed separately from `suggestions` so typing
+/// letters never invalidates or re-diffs the 30+ key views when only the suggestion strip updates.
+struct TypingKeyGridState: Sendable, Equatable {
+    var page: TypingPage = .letters
+    var shift: TypingShiftState = .off
+    var variant: TypingKeyboardVariant = .standard
+    var returnKey: TypingReturnKey = .default
+    var autocapitalization: TypingAutocapitalization = .sentences
+    var isReturnEnabled = true
+
+    var isUppercase: Bool { shift != .off || autocapitalization == .allCharacters }
+
+    init(state: TypingState = TypingState()) {
+        page = state.page
+        shift = state.shift
+        variant = state.traits.variant
+        returnKey = state.traits.returnKey
+        autocapitalization = state.traits.autocapitalization
+        isReturnEnabled = state.isReturnEnabled
+    }
+}
+
 /// What the Type page shows and does. A thin Observable shell over `TypingEngine`, which holds the logic.
 @MainActor
 @Observable
 final class KeyboardTypingModel {
     private(set) var state = TypingState()
+    private(set) var keyGridState = TypingKeyGridState()
+    private(set) var suggestions: [TypingSuggestion] = []
+    private(set) var autoAcceptSuggestionID: String?
     /// Our globe key, shown only when `needsInputModeSwitchKey` says the system draws none. Hidden until the
     /// view controller has read it.
     private(set) var showsGlobe = false
@@ -96,11 +121,23 @@ final class KeyboardTypingModel {
         )
         engine.completionHandler = autocorrector
         engine.diagnostics = diagnostics
-        engine.onChange = { [weak self] in self?.state = $0 }
+        engine.onChange = { [weak self] next in
+            guard let self else { return }
+            self.state = next
+            let nextGrid = TypingKeyGridState(state: next)
+            if self.keyGridState != nextGrid { self.keyGridState = nextGrid }
+            if self.suggestions != next.suggestions { self.suggestions = next.suggestions }
+            if self.autoAcceptSuggestionID != next.autoAcceptSuggestionID {
+                self.autoAcceptSuggestionID = next.autoAcceptSuggestionID
+            }
+        }
         // A correction landing is the one edit worth feeling: a soft tap confirms the word changed under the thumb.
         engine.onCorrectionApplied = { MuesliHaptics.dictationLiveCorrected() }
         self.engine = engine
         state = engine.state
+        keyGridState = TypingKeyGridState(state: engine.state)
+        suggestions = engine.state.suggestions
+        autoAcceptSuggestionID = engine.state.autoAcceptSuggestionID
     }
 
     /// The document's input mode when the host exposes one (the keyboard's own language, in practice), then the

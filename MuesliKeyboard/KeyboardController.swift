@@ -17,11 +17,17 @@ final class KeyboardController {
     private var eventObservationTask: Task<Void, Never>?
     private var commandAcknowledgementTask: Task<Void, Never>?
     private var visibilityHeartbeatTask: Task<Void, Never>?
+    private var checkingTimeoutTask: Task<Void, Never>?
+    private var isObservingSharedState = false
+    private var lastTypePageRuntimeRefreshAt: Date = .distantPast
     var currentFullAccess: (() -> Bool)?
     private var latestResultID: UUID?
     private var preparedRequest: DictationRequest?
     private var activeRequestID: UUID? {
-        didSet { if activeRequestID == nil { activeRewrite = nil } }
+        didSet {
+            if activeRequestID == nil { activeRewrite = nil }
+            syncHeartbeatLoop()
+        }
     }
     /// The text a voice edit is working on, while its spoken instruction is being recorded and rewritten.
     private(set) var activeRewrite: RewriteContext?
@@ -65,7 +71,9 @@ final class KeyboardController {
                 recordingStartedAt = Date()
             } else if dictationPhase != .recording, dictationPhase != .transcribing {
                 recordingStartedAt = nil
+                lastTypePageRuntimeRefreshAt = .distantPast
             }
+            syncHeartbeatLoop()
         }
     }
     private(set) var recordingStartedAt: Date?
@@ -175,12 +183,32 @@ final class KeyboardController {
         set { readinessModel.now = newValue }
     }
 
-    var readiness: KeyboardReadiness { readinessModel.readiness }
+    /// True when on-device in-keyboard dictation can start immediately without waking the host app.
+    private var canStartInKeyboardRightNow: Bool {
+        canUseInKeyboardDictation
+            && !isBlockedByAppVoiceNote
+            && recoveryRequestID == nil
+            && activeRequestID == nil
+            && !isConnectionLost
+    }
+
+    var readiness: KeyboardReadiness {
+        let base = readinessModel.readiness
+        guard canStartInKeyboardRightNow else { return base }
+        switch base.state {
+        case .checking, .failed:
+            return KeyboardReadiness(state: .ready, recordAction: .startInPlace, offersEscape: false)
+        case let .needsApp(reason) where reason != .fullAccessOff && reason != .recovery:
+            return KeyboardReadiness(state: .ready, recordAction: .startInPlace, offersEscape: false)
+        default:
+            return base
+        }
+    }
 
     /// A live app owns a recording but no audio has arrived for a while: what is on screen is not known to be true.
     /// Stop, insert and the waveform give way to a way back to Muesli, and Cancel works without the app.
-    var isConnectionLost: Bool { readiness.state == .connectionLost }
-    var readinessPresentation: KeyboardReadinessPresentation { readinessModel.presentation }
+    var isConnectionLost: Bool { readinessModel.readiness.state == .connectionLost }
+    var readinessPresentation: KeyboardReadinessPresentation { .make(readiness) }
 
     /// Where Record sends the user. When the app is not ready it is a prepare trip: load the model, then say when
     /// to come back. A start request there would only hang.
@@ -627,8 +655,8 @@ final class KeyboardController {
             statusText = "Set up a Custom LLM in Muesli"
             return
         }
-        guard readiness.recordAction != .openAppToPrepare else {
-            statusText = readinessPresentation.caption ?? "Open Muesli to get ready"
+        guard readinessModel.readiness.recordAction != .openAppToPrepare else {
+            statusText = readinessModel.presentation.caption ?? "Open Muesli to get ready"
             return
         }
         let text = textContextProvider?() ?? KeyboardTextContext()
@@ -896,7 +924,53 @@ final class KeyboardController {
         prepareLaunchRequestIfNeeded()
     }
 
+    /// True only when an active app-handoff dictation, setup verification, or time-driven loading state needs a
+    /// periodic 1 s SQLite heartbeat. Idle typing runs at 0 Hz (zero SQLite wakeups) and responds to Darwin pushes.
+    var needsPeriodicHeartbeat: Bool {
+        if hasPendingSetupVerification { return true }
+        if !isInKeyboardCaptureActive, showsActiveWaveform || activeRequestID != nil { return true }
+        switch readiness.state {
+        case .loading, .starting, .recording, .transcribing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True while the 1 s visibility/readiness heartbeat loop is actively running. Exposed for resource-budget tests.
+    var isPeriodicHeartbeatRunning: Bool { visibilityHeartbeatTask != nil }
+
+    private func syncHeartbeatLoop() {
+        guard isObservingSharedState else {
+            visibilityHeartbeatTask?.cancel()
+            visibilityHeartbeatTask = nil
+            return
+        }
+        guard needsPeriodicHeartbeat else {
+            visibilityHeartbeatTask?.cancel()
+            visibilityHeartbeatTask = nil
+            return
+        }
+        guard visibilityHeartbeatTask == nil else { return }
+        // Immediately refresh visibility when transitioning from idle into an active handoff (e.g. Action Button)
+        // so direct keyboard delivery always sees a fresh <3.5 s heartbeat.
+        publishVisibilityHeartbeat()
+        visibilityHeartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                guard self.needsPeriodicHeartbeat else {
+                    self.visibilityHeartbeatTask = nil
+                    return
+                }
+                self.publishVisibilityHeartbeat()
+                self.reevaluateReadiness()
+            }
+        }
+    }
+
     func startObservingSharedState(hasOpenAccess: Bool = true) {
+        isObservingSharedState = true
         hasOpenAccessForSetup = hasOpenAccess
         refreshSetupVerificationChallenge()
         KeyboardDiagnosticsLog.record("keyboard.appeared")
@@ -904,19 +978,17 @@ final class KeyboardController {
         // Ask a running app for a beat right now, and give it a moment to answer before calling it absent.
         readinessModel.beginChecking()
         eventBus.post(.readinessProbe)
-        visibilityHeartbeatTask?.cancel()
-        visibilityHeartbeatTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self else { return }
-                self.publishVisibilityHeartbeat()
-                self.reevaluateReadiness()
-            }
+        checkingTimeoutTask?.cancel()
+        checkingTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(AppLivenessPolicy.checkingWindow + 0.05))
+            guard !Task.isCancelled, let self else { return }
+            self.reevaluateReadiness()
         }
         eventObservationTask?.cancel()
         let events = eventBus.events()
         refreshLatestDictation()
         prepareLaunchRequestIfNeeded()
+        syncHeartbeatLoop()
         eventObservationTask = Task { @MainActor [weak self] in
             for await event in events {
                 guard !Task.isCancelled, let self else { return }
@@ -939,8 +1011,8 @@ final class KeyboardController {
     }
 
     /// Re-reads the app's record and re-judges the request in play. Time passing is an input (a heartbeat ages out,
-    /// a stage passes its bound), so this runs on the keyboard's one-second tick as well as on events. The full
-    /// refresh only runs when something that could change a request's fate has.
+    /// a stage passes its bound), so this runs on demand and on push events. The full refresh only runs when
+    /// something that could change a request's fate has.
     func reevaluateReadiness() {
         let liveBefore = readinessModel.liveness.liveBootID
         readinessModel.reload()
@@ -949,6 +1021,7 @@ final class KeyboardController {
         if liveBefore != readinessModel.liveness.liveBootID || hasRequestInPlay {
             refreshLatestDictation()
         }
+        syncHeartbeatLoop()
     }
 
     private static let settledPhases: Set<KeyboardHandoffPhase> = [.idle, .inserted, .copyRequired, .cancelled, .failed]
@@ -979,6 +1052,8 @@ final class KeyboardController {
     }
 
     func stopObservingSharedState() {
+        isObservingSharedState = false
+        lastTypePageRuntimeRefreshAt = .distantPast
         abandonInKeyboardDictationForDisappearance()
         needsForegroundStart = false
         // The waveform renders live microphone input. Off screen there is none,
@@ -1003,6 +1078,9 @@ final class KeyboardController {
         commandAcknowledgementTask = nil
         visibilityHeartbeatTask?.cancel()
         visibilityHeartbeatTask = nil
+        checkingTimeoutTask?.cancel()
+        checkingTimeoutTask = nil
+        readinessModel.endChecking()
         if let status = try? store.keyboardExtensionStatus() {
             try? store.saveKeyboardExtensionStatus(.init(
                 lastSeenAt: .now,
@@ -1041,6 +1119,7 @@ final class KeyboardController {
     }
 
     private func refreshLatestDictation() {
+        defer { syncHeartbeatLoop() }
         refreshInKeyboardAvailability()
         let snapshot: KeyboardRefreshSnapshot
         do {
@@ -1147,6 +1226,14 @@ final class KeyboardController {
 
     private func refreshRuntimeStatus() {
         guard !isInKeyboardCaptureActive else { return }
+        // On the Type page no waveform is rendered, so 12.5 Hz level-only Darwin pushes do not need 12.5 Hz
+        // SQLite opens. Phase transitions arrive separately via `.handoffStatusChanged`; sampling every 1.5 s
+        // still detects a stalled app well inside `AppLivenessPolicy.levelStaleAfter` (6 s).
+        if surface == .type, dictationPhase == .recording, activeRequestID != nil {
+            let current = now()
+            guard current.timeIntervalSince(lastTypePageRuntimeRefreshAt) >= 1.5 else { return }
+            lastTypePageRuntimeRefreshAt = current
+        }
         do {
             let runtimeStatus = try store.keyboardRuntimeStatus()
             latestRuntimeStatus = runtimeStatus

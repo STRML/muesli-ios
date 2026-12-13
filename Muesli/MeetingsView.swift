@@ -1971,7 +1971,6 @@ struct SavedAudioPlayerView: View {
     @State private var playbackError: String?
 
     private static let waveformSampleCount = 72
-    private let timer = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: MuesliTheme.spacing12) {
@@ -2034,13 +2033,18 @@ struct SavedAudioPlayerView: View {
         .onChange(of: isRecording) { _, recording in
             if recording { stopPlayback() }
         }
-        .onReceive(timer) { _ in
-            guard let player else { return }
-            currentTime = player.currentTime
-            if !player.isPlaying, isPlaying {
-                isPlaying = false
-                if currentTime >= max(duration - 0.2, 0) {
-                    resetPlayback()
+        .task(id: isPlaying) {
+            guard isPlaying else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let player else { return }
+                currentTime = player.currentTime
+                if !player.isPlaying {
+                    isPlaying = false
+                    if currentTime >= max(duration - 0.2, 0) {
+                        resetPlayback()
+                    }
+                    return
                 }
             }
         }

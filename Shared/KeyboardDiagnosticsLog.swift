@@ -65,6 +65,22 @@ enum KeyboardDiagnosticsLog {
         self.record(record.name, record.fields)
     }
 
+    struct FileFingerprint: Equatable, Sendable {
+        let size: UInt64
+        let modifiedAt: Date
+    }
+
+    /// Cheap metadata check (single `stat`, zero file read) so background shippers skip scanning unchanged logs.
+    static func fileFingerprint() -> FileFingerprint? {
+        guard let url = fileURL(),
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize,
+              let modifiedAt = values.contentModificationDate else {
+            return nil
+        }
+        return FileFingerprint(size: UInt64(max(0, size)), modifiedAt: modifiedAt)
+    }
+
     /// The buffer as text, oldest first, for export or a debug screen.
     static func exportText() -> String {
         queue.sync {

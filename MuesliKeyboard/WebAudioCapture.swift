@@ -187,7 +187,7 @@ final class WebAudioCapture: NSObject {
       // Protect startup as well as recording if the keyboard process stops pinging.
       const watchdog = setInterval(() => {
         if (performance.now() - capture.lastHeartbeat > 3000) interrupted('native-heartbeat-expired');
-      }, 500);
+      }, 1000);
       try {
         try { if (audioSession) audioSession.type = 'play-and-record'; } catch (_) {}
         stream = await navigator.mediaDevices.getUserMedia({
@@ -200,8 +200,8 @@ final class WebAudioCapture: NSObject {
         context = new AudioContext({ latencyHint: 'interactive' });
         await context.resume();
         if (stopping) return;
-        // 1024 frames is ~21 ms at 48 kHz: imperceptible latency while halving WKWebView base64 IPC traffic.
-        processor = context.createScriptProcessor(1024, 1, 1);
+        // 2048 frames is ~42 ms at 48 kHz: halves WKWebView base64 IPC traffic while keeping live partials responsive.
+        processor = context.createScriptProcessor(2048, 1, 1);
         sink = context.createGain();
         sink.gain.value = 0;
         processor.connect(sink);
@@ -211,12 +211,15 @@ final class WebAudioCapture: NSObject {
         context.onstatechange = () => { if (context.state !== 'running') interrupted('context-' + context.state); };
         if (audioSession) audioSession.onstatechange = () => { if (audioSession.state === 'interrupted') interrupted('audio-session-interrupted'); };
         const step = context.sampleRate / targetRate;
+        let output = new Int16Array(Math.ceil(2048 / step) + 2);
         let position = 0, sum = 0, count = 0;
         processor.onaudioprocess = event => {
           const input = event.inputBuffer.getChannelData(0);
-          const output = new Int16Array(Math.ceil(input.length / step) + 1);
+          const needed = Math.ceil(input.length / step) + 2;
+          if (output.length < needed) output = new Int16Array(needed);
           let written = 0, energy = 0;
-          for (const sample of input) {
+          for (let i = 0; i < input.length; i++) {
+            const sample = input[i];
             energy += sample * sample; sum += sample; count += 1; position += 1;
             if (position >= step) {
               position -= step;

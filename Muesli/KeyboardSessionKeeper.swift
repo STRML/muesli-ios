@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import os
@@ -49,7 +50,11 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
     var onRecordingFailure: (@Sendable (CheckpointingAudioWriterFailure) -> Void)?
 
     private static let sampleRate: Double = 16_000
-    private static let bufferSize: AVAudioFrameCount = 2_048
+    /// 4096 frames (~85 ms at 48 kHz) halves background audio-thread wakeups vs 2048 while keeping latency imperceptible.
+    static let bufferSize: AVAudioFrameCount = 4_096
+    /// Standby activity refresh cadence: aligned with `KeyboardRuntimeStatusPublishPolicy.refreshInterval` (5 s)
+    /// so background standby stops waking the MainActor 10x unnecessarily every 0.5 s.
+    static let standbyActivityInterval: TimeInterval = 4.5
 
     static func discardAudioTap(_ buffer: AVAudioPCMBuffer, when _: AVAudioTime) {
         _ = buffer.frameLength
@@ -362,7 +367,6 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
     }
 
     private func handle(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
-        let powerDB = Self.powerDB(for: buffer)
         let now = Date()
         let handler: (@Sendable (_ powerDB: Float, _ isCapturing: Bool) -> Void)?
         let shouldNotifyActivity: Bool
@@ -389,14 +393,27 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
             segmentID = nil
             checkpointWriter = nil
         }
-        state.latestPowerDB = powerDB
+        let isCapturing = file != nil || checkpointWriter != nil
         state.lastInputBufferAt = now
-        shouldNotifyActivity = now.timeIntervalSince(state.lastInputActivityNotifiedAt) >= 0.5
-        if shouldNotifyActivity {
-            state.lastInputActivityNotifiedAt = now
+        if !isCapturing {
+            // Standby never reads powerDB: skip DSP completely (0 FLOPs) and wake MainActor only at standby cadence.
+            shouldNotifyActivity = now.timeIntervalSince(state.lastInputActivityNotifiedAt) >= Self.standbyActivityInterval
+            if shouldNotifyActivity {
+                state.lastInputActivityNotifiedAt = now
+            }
+            handler = shouldNotifyActivity ? inputActivityHandler : nil
+        } else {
+            shouldNotifyActivity = false
+            handler = nil
         }
-        handler = inputActivityHandler
         lock.unlock()
+
+        if isCapturing {
+            let powerDB = Self.powerDB(for: buffer)
+            lock.lock()
+            state.latestPowerDB = powerDB
+            lock.unlock()
+        }
 
         if let segmentID,
            let monoBuffer = convert(buffer: buffer, targetFormat: targetFormat)
@@ -426,7 +443,7 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         }
 
         if shouldNotifyActivity {
-            handler?(powerDB, file != nil || checkpointWriter != nil)
+            handler?(-160, false)
         }
     }
 
@@ -494,19 +511,14 @@ final class KeyboardSessionKeeper: @unchecked Sendable {
         return copy
     }
 
-    private static func powerDB(for buffer: AVAudioPCMBuffer) -> Float {
+    static func powerDB(for buffer: AVAudioPCMBuffer) -> Float {
         guard let floatData = buffer.floatChannelData?[0] else { return -160 }
 
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return -160 }
 
-        var sumSquares: Float = 0
-        for index in 0..<frameCount {
-            let sample = floatData[index]
-            sumSquares += sample * sample
-        }
-
-        let rms = sqrt(sumSquares / Float(frameCount))
+        var rms: Float = 0
+        vDSP_rmsqv(floatData, 1, &rms, vDSP_Length(frameCount))
         return rms > 0.000_001 ? max(-160, min(0, 20 * log10(rms))) : -160
     }
 

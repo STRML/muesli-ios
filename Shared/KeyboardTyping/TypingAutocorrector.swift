@@ -87,36 +87,76 @@ final class TypingAutocorrector: TypingWordCompletionHandling {
 
     func wordCompleted(_ event: TypingWordCompletedEvent) -> TypingEditPlan? {
         guard isEnabled(), isCorrectableField(), let boundary = Boundary(event.boundary) else { return nil }
-        let word = event.word
-        guard TypingTokenContext.isStandaloneWord(word, contextBefore: event.contextBefore) else { return nil }
-        guard !learned.isRejected(word) else { return declined(.rejectedWord, word, boundary) }
-        guard !learned.isLearned(word) else { return declined(.learnedWord, word, boundary) }
-        if boundary.expandsShortcuts, let expansion = replacements[word.lowercased()] {
-            return plan(replacing: word, with: expansion, boundary: boundary)
-        }
-        guard !knownWords.contains(word.lowercased()) else { return nil }
-        guard let language = resolvedLanguage(), TypingLanguageResolver.baseCode(of: language) == Self.correctedLanguage
-        else { return declined(.languageUnsupported, word, boundary) }
-        if let fixed = TypingContractions.correction(for: word, strict: boundary.isStrict) {
-            return plan(replacing: word, with: fixed, boundary: boundary)
-        }
-        let startsSentence = TypingTokenContext.startsSentence(word: word, contextBefore: event.contextBefore)
-        if let fixed = TypingCommonTypos.correction(for: word, strict: boundary.isStrict, startsSentence: startsSentence) {
-            return plan(replacing: word, with: fixed, boundary: boundary)
-        }
-        guard let fixed = spellCorrection(for: word, language: language, event: event, boundary: boundary) else { return nil }
-        return plan(replacing: word, with: fixed, boundary: boundary)
+        guard let fixed = resolveCorrection(
+            for: event.word,
+            contextBefore: event.contextBefore,
+            boundary: boundary,
+            recordSideEffects: true
+        ) else { return nil }
+        return plan(replacing: event.word, with: fixed, boundary: boundary)
+    }
+
+    /// Read-only preview of the exact replacement pressing Space would apply for `word`. Used by the suggestion
+    /// strip so the highlighted auto-accept pill always matches what Space actually inserts.
+    func previewCorrection(forPartial word: String, contextBefore: String?) -> String? {
+        guard isEnabled(), isCorrectableField(), let boundary = Boundary(.space) else { return nil }
+        return resolveCorrection(
+            for: word,
+            contextBefore: contextBefore,
+            boundary: boundary,
+            recordSideEffects: false
+        )
     }
 
     // MARK: Internals
 
+    private func resolveCorrection(
+        for word: String,
+        contextBefore: String?,
+        boundary: Boundary,
+        recordSideEffects: Bool
+    ) -> String? {
+        guard TypingTokenContext.isStandaloneWord(word, contextBefore: contextBefore) else { return nil }
+        guard !learned.isRejected(word) else {
+            if recordSideEffects { _ = declined(.rejectedWord, word, boundary) }
+            return nil
+        }
+        guard !learned.isLearned(word) else {
+            if recordSideEffects { _ = declined(.learnedWord, word, boundary) }
+            return nil
+        }
+        if boundary.expandsShortcuts, let expansion = replacements[word.lowercased()] {
+            return expansion
+        }
+        guard !knownWords.contains(word.lowercased()) else { return nil }
+        guard let language = resolvedLanguage(), TypingLanguageResolver.baseCode(of: language) == Self.correctedLanguage
+        else {
+            if recordSideEffects { _ = declined(.languageUnsupported, word, boundary) }
+            return nil
+        }
+        if let fixed = TypingContractions.correction(for: word, strict: boundary.isStrict) {
+            return fixed
+        }
+        let startsSentence = TypingTokenContext.startsSentence(word: word, contextBefore: contextBefore)
+        if let fixed = TypingCommonTypos.correction(for: word, strict: boundary.isStrict, startsSentence: startsSentence) {
+            return fixed
+        }
+        return spellCorrection(
+            for: word,
+            language: language,
+            contextBefore: contextBefore,
+            boundary: boundary,
+            recordSideEffects: recordSideEffects
+        )
+    }
+
     private func spellCorrection(
-        for word: String, language: String, event: TypingWordCompletedEvent, boundary: Boundary
+        for word: String, language: String, contextBefore: String?, boundary: Boundary, recordSideEffects: Bool
     ) -> String? {
         guard TypingTokenContext.hasCorrectableShape(word) else { return nil }
         let capitalized = word.first?.isUppercase == true
         // A capital in the middle of a sentence is a name; at the start of one it is auto-capitalize.
-        if capitalized, !TypingTokenContext.startsSentence(word: word, contextBefore: event.contextBefore) { return nil }
+        if capitalized, !TypingTokenContext.startsSentence(word: word, contextBefore: contextBefore) { return nil }
         let checker = checker()
         guard checker.isMisspelled(word, language: language) else { return nil }
         let pool = TypingCandidatePool(checker: checker, language: language, options: poolOptions)
@@ -125,10 +165,12 @@ final class TypingAutocorrector: TypingWordCompletionHandling {
             for: word, candidates: candidates, strict: boundary.isStrict, tuning: tuning
         )
         guard case .correct(let guess) = decision else {
-            if case .declined(let reason) = decision {
-                noteDeclined(reason, word, boundary, candidates: candidates, checker: checker, language: language)
+            if recordSideEffects {
+                if case .declined(let reason) = decision {
+                    noteDeclined(reason, word, boundary, candidates: candidates, checker: checker, language: language)
+                }
+                noteLeftAsTyped(word)
             }
-            noteLeftAsTyped(word)
             return nil
         }
         guard capitalized else { return guess }

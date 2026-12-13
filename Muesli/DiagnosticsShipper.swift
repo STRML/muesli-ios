@@ -18,12 +18,13 @@ final class DiagnosticsShipper: ObservableObject {
     @Published private(set) var lastMessage: String?
 
     private static let logger = Logger(subsystem: MuesliAppConstants.bundleIdentifier, category: "diagnostics-shipping")
-    private static let loopInterval: Duration = .seconds(15)
+    private static let loopInterval: Duration = .seconds(60)
 
     private let engine: DiagnosticsUploadEngine
     private var loop: Task<Void, Never>?
     private var backgroundFlush: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var lastScannedFingerprint: KeyboardDiagnosticsLog.FileFingerprint?
 
     private init() {
         engine = DiagnosticsUploadEngine(
@@ -99,11 +100,19 @@ final class DiagnosticsShipper: ObservableObject {
     @discardableResult
     private func tick(_ trigger: DiagnosticsFlushTrigger, backfill: Bool = false) async -> DiagnosticsFlushReport {
         let settings = Self.currentSettings()
+        if trigger == .timer, !backfill, settings.enabled, status.queuedEvents == 0 {
+            let fingerprint = KeyboardDiagnosticsLog.fileFingerprint()
+            if fingerprint == lastScannedFingerprint {
+                return .idle
+            }
+        }
+        let fingerprintBeforeRead = settings.enabled ? KeyboardDiagnosticsLog.fileFingerprint() : nil
         let logText = settings.enabled
             ? await Task.detached(priority: .utility) { KeyboardDiagnosticsLog.exportText() }.value
             : ""
         let report = await engine.run(settings: settings, logText: logText, trigger: trigger, backfill: backfill)
         status = await engine.status()
+        if settings.enabled { lastScannedFingerprint = fingerprintBeforeRead }
         if case .failed(let code) = report { Self.logger.notice("upload failed: \(code, privacy: .public)") }
         return report
     }

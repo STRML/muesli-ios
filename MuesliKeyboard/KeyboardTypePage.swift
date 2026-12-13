@@ -9,16 +9,27 @@ struct KeyboardTypePage: View {
 
     @Bindable var controller: KeyboardController
 
+    var body: some View {
+        VStack(spacing: CGFloat(TypingMetrics.stripGap)) {
+            KeyboardTypeStripView(controller: controller)
+                .frame(height: CGFloat(TypingMetrics.stripHeight))
+                .padding(.horizontal, Self.sideBleed)
+            KeyboardKeyGridSection(controller: controller)
+        }
+    }
+}
+
+/// Isolated observation scope for the suggestion/status strip so suggestion updates on every keystroke never
+/// invalidate the 4 key rows below it.
+private struct KeyboardTypeStripView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let controller: KeyboardController
+
     private var typing: KeyboardTypingModel { controller.typing }
     private var isActive: Bool { controller.showsActiveWaveform }
 
     var body: some View {
-        VStack(spacing: CGFloat(TypingMetrics.stripGap)) {
-            strip
-                .frame(height: CGFloat(TypingMetrics.stripHeight))
-                .padding(.horizontal, Self.sideBleed)
-            keyRows
-        }
+        strip
     }
 
     // MARK: Strip
@@ -27,8 +38,17 @@ struct KeyboardTypePage: View {
         TypingStripContent.resolve(
             isDictationActive: isActive,
             canUndoRewrite: controller.canUndoRewrite,
-            suggestions: typing.state.suggestions
+            suggestions: typing.suggestions
         )
+    }
+
+    private var stripModeID: Int {
+        switch stripKind {
+        case .dictationStatus: 0
+        case .undoEdit: 1
+        case .suggestions: 2
+        case .empty: 3
+        }
     }
 
     private var strip: some View {
@@ -36,9 +56,11 @@ struct KeyboardTypePage: View {
             if isActive {
                 cancelSlot
                     .frame(width: 40, height: CGFloat(TypingMetrics.stripHeight))
+                    .transition(.opacity)
             } else if stripKind.offersSettingsAndStart, let settingsURL = controller.settingsURL {
                 settingsSlot(settingsURL)
                     .frame(width: 40, height: CGFloat(TypingMetrics.stripHeight))
+                    .transition(.opacity)
             }
             stripContent
                 .frame(maxWidth: .infinity)
@@ -46,6 +68,12 @@ struct KeyboardTypePage: View {
             trailingSlot
                 .frame(width: 40, height: CGFloat(TypingMetrics.stripHeight))
         }
+        .animation(
+            controller.isLaunchSettled
+                ? (reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.22, dampingFraction: 0.88))
+                : nil,
+            value: stripModeID
+        )
     }
 
     /// Settings, at the strip's left while it has nothing to suggest.
@@ -132,37 +160,66 @@ struct KeyboardTypePage: View {
         switch stripKind {
         case .dictationStatus:
             KeyboardDictationStatusView(controller: controller)
+                .transition(.opacity)
         case .undoEdit:
             KeyboardUndoEditButton(controller: controller).clipped()
+                .transition(.opacity)
         case .suggestions(let suggestions):
-            KeyboardSuggestionStrip(suggestions: suggestions) { typing.accept($0) }.clipped()
+            KeyboardSuggestionStrip(
+                suggestions: suggestions,
+                autoAcceptID: typing.autoAcceptSuggestionID
+            ) { suggestion in
+                MuesliHaptics.play(.suggestion)
+                typing.accept(suggestion)
+            }
+            .clipped()
+            .transition(.opacity)
         case .empty:
             if controller.readinessPresentation.needsAttention {
                 KeyboardReadinessBadge(controller: controller)
+                    .transition(.opacity)
             } else {
                 startPill
+                    .transition(.opacity)
             }
         }
     }
 
-    // MARK: Keys
+}
 
-    private var keyRows: some View {
-        let state = typing.state
+/// Isolated observation scope for the 4 key rows: reads only `typing.keyGridState` and `typing.showsGlobe`, so
+/// typing letters never re-evaluates any key view when suggestions update.
+private struct KeyboardKeyGridSection: View {
+    let controller: KeyboardController
+
+    private var typing: KeyboardTypingModel { controller.typing }
+
+    var body: some View {
+        let grid = typing.keyGridState
         let rows = TypingLayout.rows(
-            page: state.page,
-            uppercase: state.isUppercase,
-            traits: state.traits,
+            page: grid.page,
+            uppercase: grid.isUppercase,
+            traits: TypingTraits(
+                autocapitalization: grid.autocapitalization,
+                returnKey: grid.returnKey,
+                variant: grid.variant
+            ),
             showsGlobe: typing.showsGlobe
         )
         let rowHeight = CGFloat(TypingMetrics.keyHeight + TypingMetrics.rowSpacing)
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 TypingKeyRow(keys: row) { key in
-                    KeyboardTypeKey(key: key, controller: controller)
+                    KeyboardTypeKey(key: key, grid: grid, controller: controller)
                 }
                 .frame(height: rowHeight)
             }
+        }
+        .overlay {
+            KeyboardTouchPlaneOverlay(rows: rows) { action in
+                typing.perform(action)
+            }
+            .accessibilityHidden(true)
         }
         // Each row is a full row plus a gap tall so no tap lands between keys; the first and last overhang the
         // strip gap and bottom inset by half a gap.
@@ -175,40 +232,120 @@ struct KeyboardTypePage: View {
 
 struct KeyboardSuggestionStrip: View {
     let suggestions: [TypingSuggestion]
+    var autoAcceptID: String? = nil
     let onTap: (TypingSuggestion) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var highlightNamespace
+
     var body: some View {
+        let slots = Self.arrangedSlots(suggestions: suggestions, autoAcceptID: autoAcceptID)
+        let indexByID = Dictionary(
+            uniqueKeysWithValues: suggestions.enumerated().map { ($0.element.id, $0.offset) }
+        )
         HStack(spacing: 0) {
-            ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
-                if index > 0 {
+            ForEach(0..<3, id: \.self) { slotIndex in
+                if slotIndex > 0 {
                     Rectangle()
                         .fill(MuesliTheme.surfaceBorder)
                         .frame(width: 1, height: 22)
+                        .opacity(dividerVisible(before: slotIndex, in: slots) ? 1 : 0)
                 }
-                let isPrimaryCorrection = isPrimaryAutocorrect(suggestion, at: index)
-                Button {
-                    onTap(suggestion)
-                } label: {
+                slotView(slots[slotIndex], sourceIndex: slots[slotIndex].flatMap { indexByID[$0.id] })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.20, dampingFraction: 0.86),
+            value: suggestions
+        )
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.20, dampingFraction: 0.86),
+            value: autoAcceptID
+        )
+    }
+
+    @ViewBuilder
+    private func slotView(_ suggestion: TypingSuggestion?, sourceIndex: Int?) -> some View {
+        if let suggestion {
+            let isAutoAccept = autoAcceptID != nil && suggestion.id == autoAcceptID
+            Button {
+                onTap(suggestion)
+            } label: {
+                ZStack {
+                    if isAutoAccept {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(MuesliTheme.textPrimary.opacity(0.11))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 3)
+                            .matchedGeometryEffect(id: "autoAcceptPill", in: highlightNamespace)
+                    }
                     Text(display(suggestion))
-                        .font(.system(size: 17, weight: isPrimaryCorrection ? .semibold : (isQuoted(suggestion) ? .regular : .medium)))
+                        .font(.system(
+                            size: 17,
+                            weight: isAutoAccept ? .semibold : (isQuoted(suggestion) ? .regular : .medium)
+                        ))
                         .foregroundStyle(isQuoted(suggestion) ? MuesliTheme.textSecondary : MuesliTheme.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background {
-                            if isPrimaryCorrection {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(MuesliTheme.textPrimary.opacity(0.09))
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
+                        .id(suggestion.id)
+                        .transition(suggestionTransition)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(suggestion.text)
-                .accessibilityIdentifier("keyboard.suggestion.\(index)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(SuggestionSlotPressStyle())
+            .accessibilityLabel(suggestion.text)
+            .accessibilityIdentifier("keyboard.suggestion.\(sourceIndex ?? 0)")
+        } else {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var suggestionTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 2)),
+            removal: .opacity.combined(with: .scale(scale: 0.96))
+        )
+    }
+
+    private func dividerVisible(before slotIndex: Int, in slots: [TypingSuggestion?]) -> Bool {
+        slots[slotIndex - 1] != nil || slots[slotIndex] != nil
+    }
+
+    /// Maps 1-3 suggestions onto QuickType's steady 3-column rhythm (Left / Center / Right) so the primary
+    /// candidate or undo pill sits dead-center and columns never jump horizontally while typing.
+    static func arrangedSlots(suggestions: [TypingSuggestion], autoAcceptID: String?) -> [TypingSuggestion?] {
+        switch suggestions.count {
+        case 0:
+            return [nil, nil, nil]
+        case 1:
+            return [nil, suggestions[0], nil]
+        case 2:
+            if suggestions[0].kind == .verbatim {
+                return [suggestions[0], suggestions[1], nil]
+            }
+            if suggestions[1].kind == .verbatim {
+                return [suggestions[1], suggestions[0], nil]
+            }
+            return [nil, suggestions[0], suggestions[1]]
+        default:
+            let top3 = Array(suggestions.prefix(3))
+            if top3[0].kind == .verbatim {
+                return [top3[0], top3[1], top3[2]]
+            }
+            if top3[1].kind == .verbatim {
+                return [top3[1], top3[0], top3[2]]
+            }
+            if let autoAcceptID, let autoIndex = top3.firstIndex(where: { $0.id == autoAcceptID }), autoIndex != 1 {
+                var others = top3
+                let primary = others.remove(at: autoIndex)
+                return [others[0], primary, others[1]]
+            }
+            return [top3[1], top3[0], top3[2]]
         }
     }
 
@@ -221,12 +358,20 @@ struct KeyboardSuggestionStrip: View {
     private func isQuoted(_ suggestion: TypingSuggestion) -> Bool {
         suggestion.kind == .verbatim || suggestion.kind == .original
     }
+}
 
-    /// Highlights the active autocorrect target (just like native iOS QuickType's pill) so the user sees
-    /// what Space will accept.
-    private func isPrimaryAutocorrect(_ suggestion: TypingSuggestion, at index: Int) -> Bool {
-        guard suggestion.kind == .correction || suggestion.kind == .lexicon else { return false }
-        return suggestions.firstIndex(where: { $0.kind == .correction || $0.kind == .lexicon }) == index
+/// Instant subtle wash when tapping a suggestion slot, matching iOS QuickType's crisp selection feedback.
+private struct SuggestionSlotPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                if configuration.isPressed {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(MuesliTheme.textPrimary.opacity(0.14))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 3)
+                }
+            }
     }
 }
 
@@ -326,97 +471,11 @@ private struct TypingRecordKeyControl<Label: View>: View {
     }
 }
 
-/// A key's touch surface. The highlight and the haptic land on touch-down, and the action fires on a release that
-/// stays near the key: a fast thumb that drifts a few points still types, while a deliberate slide away cancels.
-/// Delete repeats from the touch-down while the finger stays put.
-private enum KeyboardKeyTouch {
-    /// How far the finger may drift from where it landed and still count as a tap, in points.
-    /// Generous enough that rapid thumb rolling never silently drops letters.
-    static let slop: CGFloat = 28
-}
-
-private struct KeyboardTypeKeyControl<Label: View>: View {
-    let feedback: MuesliHaptics.KeyFeedback
-    let repeats: Bool
-    let action: () -> Void
-    @ViewBuilder let label: () -> Label
-
-    @State private var isDown = false
-    @State private var isCancelled = false
-    @State private var repeatTask: Task<Void, Never>?
-
-    var body: some View {
-        label()
-            .scaleEffect(isDown ? 0.96 : 1)
-            .brightness(isDown ? -0.06 : 0)
-            .animation(.easeOut(duration: 0.09), value: isDown)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if !isDown, !isCancelled {
-                            isDown = true
-                            MuesliHaptics.play(feedback)
-                            if repeats { startRepeating() }
-                        } else if isDown, !isNearStart(value) {
-                            cancel()
-                        }
-                    }
-                    .onEnded { value in
-                        let fires = !isCancelled && isNearStart(value)
-                        // A repeat key already acted on touch-down; only a tap that skipped the change fires here.
-                        let needsReleaseTap = repeats && !isDown
-                        isDown = false
-                        isCancelled = false
-                        stopRepeat()
-                        if fires, !repeats || needsReleaseTap { action() }
-                    }
-            )
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { action() }
-            .onDisappear { reset() }
-    }
-
-    private func isNearStart(_ value: DragGesture.Value) -> Bool {
-        value.translation.width * value.translation.width + value.translation.height * value.translation.height
-            <= KeyboardKeyTouch.slop * KeyboardKeyTouch.slop
-    }
-
-    /// Delete acts at once, then again after a pause and at a steady rate until release.
-    private func startRepeating() {
-        action()
-        repeatTask = Task { @MainActor in
-            try? await Task.sleep(for: KeyboardKeyRepeat.delay)
-            while !Task.isCancelled {
-                action()
-                try? await Task.sleep(for: KeyboardKeyRepeat.interval)
-            }
-        }
-    }
-
-    private func cancel() {
-        isDown = false
-        isCancelled = true
-        stopRepeat()
-    }
-
-    private func reset() {
-        isDown = false
-        isCancelled = false
-        stopRepeat()
-    }
-
-    private func stopRepeat() {
-        repeatTask?.cancel()
-        repeatTask = nil
-    }
-}
-
 private struct KeyboardTypeKey: View {
     static let faceInset: CGFloat = 3
 
     let key: TypingKey
+    let grid: TypingKeyGridState
     let controller: KeyboardController
 
     private var typing: KeyboardTypingModel { controller.typing }
@@ -430,7 +489,10 @@ private struct KeyboardTypeKey: View {
                 .accessibilityLabel(recordLabel)
                 .accessibilityIdentifier("keyboard.record")
         case .backspace:
-            keyControl(fill: TypingKeyPalette.specialFill, feedback: .tap, repeats: true, action: { typing.perform(.backspace) }) {
+            accessibleKeyFace(
+                fill: TypingKeyPalette.specialFill,
+                action: { typing.perform(.backspace) }
+            ) {
                 Image(systemName: "delete.left").font(.system(size: 19, weight: .medium))
             }
             .accessibilityLabel("Delete")
@@ -438,9 +500,8 @@ private struct KeyboardTypeKey: View {
             face(Image(systemName: "globe").font(.system(size: 19, weight: .medium)), fill: TypingKeyPalette.specialFill)
                 .overlay(KeyboardGlobeTouchOverlay(controller: controller))
         case .shift:
-            keyControl(
-                fill: typing.state.shift == .off ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
-                feedback: .modifier,
+            accessibleKeyFace(
+                fill: grid.shift == .off ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
                 action: { typing.perform(.shift) }
             ) {
                 Image(systemName: shiftSymbol).font(.system(size: 19, weight: .medium))
@@ -448,30 +509,28 @@ private struct KeyboardTypeKey: View {
             .accessibilityLabel("Shift")
             .accessibilityValue(shiftValue)
         case .space:
-            keyControl(fill: TypingKeyPalette.letterFill, feedback: .tap, action: { typing.perform(.space) }) {
+            accessibleKeyFace(fill: TypingKeyPalette.letterFill, action: { typing.perform(.space) }) {
                 Text("space").font(.system(size: 16))
             }
             .accessibilityLabel("Space")
         case .returnKey:
-            keyControl(
+            accessibleKeyFace(
                 fill: key.isProminent ? MuesliTheme.accent : TypingKeyPalette.specialFill,
-                feedback: .modifier,
                 action: { typing.perform(.returnKey) }
             ) {
                 Text(key.label).font(.system(size: 16, weight: key.isProminent ? .semibold : .regular))
             }
             .foregroundStyle(key.isProminent ? Color.white : MuesliTheme.textPrimary)
-            .opacity(typing.state.isReturnEnabled ? 1 : 0.45)
+            .opacity(grid.isReturnEnabled ? 1 : 0.45)
             .accessibilityLabel(key.label)
         case .switchPage:
-            keyControl(fill: TypingKeyPalette.specialFill, feedback: .modifier, action: { typing.perform(key.action) }) {
+            accessibleKeyFace(fill: TypingKeyPalette.specialFill, action: { typing.perform(key.action) }) {
                 Text(key.label).font(.system(size: 16))
             }
             .accessibilityLabel(key.label)
         case .character(let text):
-            keyControl(
+            accessibleKeyFace(
                 fill: key.isSpecial ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
-                feedback: .tap,
                 action: { typing.perform(.character(text)) }
             ) {
                 Text(key.label).font(.system(size: 22))
@@ -480,16 +539,17 @@ private struct KeyboardTypeKey: View {
         }
     }
 
-    private func keyControl<Label: View>(
+    /// Painted face for keys owned by `KeyboardTouchPlaneOverlay`: zero SwiftUI gesture or animation state,
+    /// while preserving full VoiceOver traits and actions.
+    private func accessibleKeyFace<Label: View>(
         fill: Color,
-        feedback: MuesliHaptics.KeyFeedback,
-        repeats: Bool = false,
         action: @escaping () -> Void,
-        @ViewBuilder label: @escaping () -> Label
+        @ViewBuilder label: () -> Label
     ) -> some View {
-        KeyboardTypeKeyControl(feedback: feedback, repeats: repeats, action: action) {
-            face(label(), fill: fill)
-        }
+        face(label(), fill: fill)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
     }
 
     /// The painted key, inset inside its tap area.
@@ -519,7 +579,7 @@ private struct KeyboardTypeKey: View {
     }
 
     private var shiftSymbol: String {
-        switch typing.state.shift {
+        switch grid.shift {
         case .off: "shift"
         case .once: "shift.fill"
         case .locked: "capslock.fill"
@@ -527,7 +587,7 @@ private struct KeyboardTypeKey: View {
     }
 
     private var shiftValue: String {
-        switch typing.state.shift {
+        switch grid.shift {
         case .off: "off"
         case .once: "on for the next letter"
         case .locked: "caps lock"

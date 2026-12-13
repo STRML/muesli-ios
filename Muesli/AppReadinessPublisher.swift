@@ -42,7 +42,7 @@ final class AppReadinessPublisher: @unchecked Sendable {
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let interval = AppLivenessPolicy.heartbeatInterval
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(500))
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(1))
         timer.setEventHandler { [weak self] in self?.write() }
         timer.resume()
         lock.lock()

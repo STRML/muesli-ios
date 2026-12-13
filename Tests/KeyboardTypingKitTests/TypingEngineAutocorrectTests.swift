@@ -530,4 +530,45 @@ final class TypingEngineAutocorrectTests: XCTestCase {
         engine.tapBackspace()
         XCTAssertEqual(engine.state.shift, .off)
     }
+
+    // MARK: WYSIWYG auto-accept pill & most-likely candidate on Space
+
+    func testAutoAcceptSuggestionIDMatchesExactSpaceReplacement() {
+        source.table["teh"] = [
+            TypingSuggestion(text: "teh", kind: .verbatim),
+            TypingSuggestion(text: "the", kind: .correction),
+            TypingSuggestion(text: "tech", kind: .correction),
+        ]
+        typeWord("teh")
+        XCTAssertEqual(engine.state.autoAcceptSuggestionID, "correction:the")
+        XCTAssertEqual(engine.state.suggestions.map(\.text), ["teh", "the", "tech"])
+
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "the ")
+        XCTAssertNil(engine.state.autoAcceptSuggestionID)
+    }
+
+    func testNonCorrectableWordHasNoAutoAcceptHighlight() {
+        source.table["hello"] = [
+            TypingSuggestion(text: "hello", kind: .completion),
+            TypingSuggestion(text: "help", kind: .completion),
+        ]
+        typeWord("hello")
+        XCTAssertNil(engine.state.autoAcceptSuggestionID)
+    }
+
+    func testSpaceAcceptsMostLikelyCandidateWhenCheckerRanksItFirst() {
+        checker.misspelled.insert("abot")
+        checker.guessTable["abot"] = ["about", "abort"]
+        checker.listGuessesAsUsed()
+        source.table["abot"] = [
+            TypingSuggestion(text: "abot", kind: .verbatim),
+            TypingSuggestion(text: "about", kind: .correction),
+            TypingSuggestion(text: "abort", kind: .correction),
+        ]
+        typeWord("abot")
+        XCTAssertEqual(engine.state.autoAcceptSuggestionID, "correction:about")
+        engine.tapSpace()
+        XCTAssertEqual(document.before, "about ")
+    }
 }
