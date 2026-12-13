@@ -105,14 +105,12 @@ struct KeyboardDictationStatusView: View {
     }
 
     private var activeCaption: String {
-        switch controller.dictationPhase {
-        case .recording:
-            "Listening · tap the pill to insert"
-        case .transcribing:
-            controller.activeRewrite != nil ? "Applying your edit" : "Writing your text"
-        default:
-            "Starting"
+        if controller.dictationPhase == .transcribing {
+            if controller.activeRewrite != nil { return "Applying your edit" }
+            // The words are already in the field: only the final pass is left.
+            return controller.liveTyper.isWritingToField ? "Refining…" : "Writing your text"
         }
+        return controller.dictationPhase == .recording ? "Listening · tap the pill to insert" : "Starting"
     }
 }
 
@@ -248,10 +246,10 @@ private struct HoldToRepeat: ViewModifier {
         guard repeatTask == nil else { return }
         action()
         repeatTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(360))
+            try? await Task.sleep(for: .milliseconds(300))
             while !Task.isCancelled {
                 action()
-                try? await Task.sleep(for: .milliseconds(65))
+                try? await Task.sleep(for: .milliseconds(55))
             }
         }
     }

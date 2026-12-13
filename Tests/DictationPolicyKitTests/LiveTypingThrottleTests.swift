@@ -4,6 +4,11 @@ import XCTest
 final class LiveTypingThrottleTests: XCTestCase {
     private let interval = LiveTypingThrottle.minInterval
 
+    // One write a frame: partials flow at 30 Hz as you speak, and a burst still coalesces.
+    func testTheWindowIsOneFrameAtThirtyHertz() {
+        XCTAssertEqual(interval, 1.0 / 30.0, accuracy: 1e-9)
+    }
+
     func testTheFirstUpdateIsAppliedAtOnce() {
         var throttle = LiveTypingThrottle()
         XCTAssertEqual(throttle.offer("hello", now: 10), .applyNow("hello"))
@@ -12,17 +17,17 @@ final class LiveTypingThrottleTests: XCTestCase {
     func testAnUpdateInsideTheWindowWaitsForTheWindowToClose() {
         var throttle = LiveTypingThrottle()
         _ = throttle.offer("hello", now: 10)
-        XCTAssertEqual(throttle.offer("hello there", now: 10.05), .waitUntil(10 + interval))
+        XCTAssertEqual(throttle.offer("hello there", now: 10.01), .waitUntil(10 + interval))
     }
 
     // U4: only the latest of a burst is written, and in order.
     func testABurstCoalescesToTheLatestText() {
         var throttle = LiveTypingThrottle()
         _ = throttle.offer("a", now: 10)
-        _ = throttle.offer("ab", now: 10.02)
-        _ = throttle.offer("abc", now: 10.04)
-        _ = throttle.offer("abcd", now: 10.06)
-        XCTAssertNil(throttle.takePending(now: 10.1), "taken before the window closed")
+        _ = throttle.offer("ab", now: 10.01)
+        _ = throttle.offer("abc", now: 10.02)
+        _ = throttle.offer("abcd", now: 10.03)
+        XCTAssertNil(throttle.takePending(now: 10.02), "taken before the window closed")
         XCTAssertEqual(throttle.takePending(now: 10 + interval), "abcd")
         XCTAssertNil(throttle.takePending(now: 10 + interval + 1), "the same text twice")
     }
@@ -44,8 +49,8 @@ final class LiveTypingThrottleTests: XCTestCase {
     func testATextThatChangesBackInsideTheWindowIsNotWritten() {
         var throttle = LiveTypingThrottle()
         _ = throttle.offer("first", now: 10)
-        _ = throttle.offer("second", now: 10.05)
-        XCTAssertEqual(throttle.offer("first", now: 10.1), .none)
+        _ = throttle.offer("second", now: 10.005)
+        XCTAssertEqual(throttle.offer("first", now: 10.01), .none)
         XCTAssertNil(throttle.takePending(now: 10 + interval))
     }
 
@@ -58,15 +63,14 @@ final class LiveTypingThrottleTests: XCTestCase {
         XCTAssertEqual(throttle.offer("a", now: 20.01), .applyNow("a"))
     }
 
-    // Ten updates a second for ten seconds: at most about six writes a second.
-    func testTenUpdatesASecondAreWrittenAtMostAboutSixTimesASecond() {
+    // Partials at 60 Hz for two seconds: one write a frame, latest last, in order, never starved.
+    func testSixtyUpdatesASecondAreWrittenOnceAFrame() {
         var throttle = LiveTypingThrottle()
         var writes: [String] = []
-        var now = 100.0
         var text = ""
         var nextWake: TimeInterval?
-        for step in 0..<100 {
-            now = 100 + Double(step) * 0.1
+        for step in 0..<120 {
+            let now = 100 + Double(step) / 60
             if let wake = nextWake, now >= wake, let pending = throttle.takePending(now: now) {
                 writes.append(pending)
                 nextWake = nil
@@ -78,8 +82,8 @@ final class LiveTypingThrottleTests: XCTestCase {
             case .none: break
             }
         }
-        XCTAssertLessThanOrEqual(writes.count, 62, "more than six writes a second")
-        XCTAssertGreaterThan(writes.count, 40, "starved")
+        XCTAssertLessThanOrEqual(writes.count, 62, "more than a write a frame")
+        XCTAssertGreaterThanOrEqual(writes.count, 55, "starved")
         XCTAssertEqual(writes, writes.sorted { $0.count < $1.count }, "reordered")
     }
 }

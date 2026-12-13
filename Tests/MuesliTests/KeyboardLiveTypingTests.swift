@@ -129,6 +129,55 @@ final class KeyboardLiveTypingTests: XCTestCase {
         XCTAssertEqual(d.document, "First. Second.")
     }
 
+    // A5: a field that already took live words types the first partial at once, with no probe to wait out.
+    func testASecondDictationInAProvenFieldTypesTheFirstPartialWithNoProbeStall() throws {
+        try make(before: "Hi ")
+        try d.startRecording()
+        try d.hear("first")
+        XCTAssertEqual(phase, .live)
+        try d.stopAndTranscribe()
+        try d.finish("First.")
+        try d.startRecording()
+        try d.hear("second", settle: false)
+        XCTAssertEqual(phase, .live, "the probe ran again in a field that had already proved it takes marked words")
+        XCTAssertEqual(d.document, "Hi First.second")
+    }
+
+    // A6: an unknown field costs two polls, 50 ms, rather than two timeouts.
+    func testTheFirstDictationInAnUnknownFieldReachesLiveInTwoPolls() throws {
+        try make(before: "Hi ")
+        try d.startRecording()
+        try d.hear("hello", settle: false)
+        XCTAssertEqual(phase, .probingAppearance)
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .probingReplace)
+        d.clock.advance(KeyboardLiveTyper.probePoll)
+        XCTAssertEqual(phase, .live)
+        XCTAssertEqual(d.document, "Hi hello")
+    }
+
+    // A7: a proven field that stops taking marked words still falls back, and the final is not lost.
+    func testAProvenFieldThatStopsTakingMarkedWordsFallsBackToTheStrip() throws {
+        try make(before: "Hi ")
+        try d.startRecording()
+        try d.hear("first")
+        try d.stopAndTranscribe()
+        try d.finish("First.")
+        d.host.model.behavior = .ignoresMarked
+        try d.startRecording()
+        try d.hear("second", settle: false)
+        XCTAssertEqual(phase, .live, "the first partial did not go in")
+        d.settleHost(seconds: 0.2)
+        XCTAssertEqual(phase, .stripOnly(.hostRewrote))
+        XCTAssertEqual(d.document, "Hi First.")
+        try d.stopAndTranscribe()
+        try d.finish("Second.")
+        XCTAssertEqual(d.document, "Hi First.Second.")
+        try d.startRecording()
+        try d.hear("third")
+        XCTAssertEqual(phase, .stripOnly(.settingOff), "a field that drops the words is still remembered as such")
+    }
+
     // MARK: B: ending without a final
 
     // B1: the user cancels (the X): the field is as it was, and late partials add nothing.
@@ -560,7 +609,7 @@ final class KeyboardLiveTypingTests: XCTestCase {
 
     // MARK: G: updates
 
-    // G1 (U4): ten updates a second are written at most about six times a second, latest last, in order.
+    // G1 (U4): a burst of partials coalesces to one write a frame, latest last, in order.
     func testBurstsOfPartialsAreCoalescedAndNeverReordered() throws {
         try make()
         try d.startRecording()
@@ -570,9 +619,9 @@ final class KeyboardLiveTypingTests: XCTestCase {
         for word in ["two", "three", "four", "five", "six", "seven", "eight"] {
             spoken += " " + word
             try d.hear(spoken, settle: false)
-            d.clock.advance(0.03)
+            d.clock.advance(0.015)
         }
-        XCTAssertLessThanOrEqual(d.host.markedWrites.count - before, 3, "\(d.host.markedWrites)")
+        XCTAssertLessThanOrEqual(d.host.markedWrites.count - before, 5, "\(d.host.markedWrites)")
         d.settleHost()
         XCTAssertEqual(d.document, spoken)
         let lengths = d.host.markedWrites.map(\.count)

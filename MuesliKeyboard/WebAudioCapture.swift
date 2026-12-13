@@ -200,7 +200,8 @@ final class WebAudioCapture: NSObject {
         context = new AudioContext({ latencyHint: 'interactive' });
         await context.resume();
         if (stopping) return;
-        processor = context.createScriptProcessor(1024, 1, 1);
+        // 512 frames is ~11 ms at 48 kHz: the first words reach Speech sooner, and the keyboard stops sooner.
+        processor = context.createScriptProcessor(512, 1, 1);
         sink = context.createGain();
         sink.gain.value = 0;
         processor.connect(sink);

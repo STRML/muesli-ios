@@ -16,6 +16,7 @@ private final class Harness {
         enabled: Bool = true,
         hasHost: Bool = true,
         isRewrite: Bool = false,
+        skipProbe: Bool = false,
         configure: (ModelMarkedHost) -> Void = { _ in }
     ) {
         host = ModelMarkedHost(before: before, after: after, behavior: behavior)
@@ -24,7 +25,7 @@ private final class Harness {
         base = host.snapshot()
         session = LiveTypingSession(
             requestID: UUID(), base: base, isEnabled: enabled, hasHost: hasHost, isRewrite: isRewrite,
-            chunkThreshold: chunkThreshold
+            skipProbe: skipProbe, chunkThreshold: chunkThreshold
         )
     }
 
@@ -99,6 +100,40 @@ final class LiveTypingSessionTests: XCTestCase {
         h.reachLive()
         let result = h.session.final(" Hello there.\n", snapshot: h.host.snapshot())
         XCTAssertEqual(result.commands, [.setMarked(" Hello there.\n"), .unmark])
+    }
+
+    // MARK: A field that already proved it takes marked words
+
+    func testAProvenFieldTypesTheFirstPartialWithoutAProbe() {
+        let h = Harness(skipProbe: true)
+        XCTAssertEqual(h.partial("hello"), [.setMarked("hello")])
+        XCTAssertEqual(h.session.phase, .live)
+        XCTAssertEqual(h.host.document, "Hello hello")
+        h.partial("hello world")
+        XCTAssertEqual(h.host.document, "Hello hello world")
+        XCTAssertEqual(h.host.markedLength, 11)
+    }
+
+    func testAProvenFieldThatDropsTheWordsFallsBackToThePlainFinal() {
+        let h = Harness(skipProbe: true)
+        h.partial("hello world")
+        h.host.hostRewritesItsText()
+        h.settle()
+        XCTAssertEqual(h.session.phase, .stripOnly(.hostRewrote))
+        XCTAssertTrue(h.session.fieldCannotTakeLiveWords)
+        let result = h.session.final("Hello world.", snapshot: h.host.snapshot())
+        XCTAssertEqual(result.outcome, .insertPlain("Hello world."))
+    }
+
+    func testASkipProbeNeverOverridesTheSettingSelectionOrARewrite() {
+        let cases: [(Harness, LiveTypingOff)] = [
+            (Harness(enabled: false, skipProbe: true), .settingOff),
+            (Harness(isRewrite: true, skipProbe: true), .rewrite),
+            (Harness(skipProbe: true, configure: { $0.userSelects(3) }), .selection),
+        ]
+        for (h, reason) in cases {
+            XCTAssertEqual(h.session.phase, .stripOnly(reason))
+        }
     }
 
     // MARK: Hosts that cannot do it (P2-P5)
@@ -517,6 +552,19 @@ final class LiveTypingSessionTests: XCTestCase {
         XCTAssertEqual(result.outcome, .replacedInPlace)
         h.host.perform(result.commands)
         XCTAssertEqual(h.host.document, "Hello " + final)
+    }
+
+    // A final that changes punctuation inside committed text deletes only the tail that differs, not every word.
+    func testAFinalThatRevisesOnlyTheTailDeletesJustTheTail() {
+        let h = Harness(chunkThreshold: 30)
+        h.reachLive(with: "This is sentence number 1.")
+        h.partial("This is sentence number 1. And a tail")
+        XCTAssertFalse(h.session.committed.isEmpty, "nothing was committed")
+        let result = h.session.final("This is sentence number 1! And a tail", snapshot: h.host.snapshot())
+        XCTAssertEqual(result.commands, [.unmark, .deleteBackward(12), .insert("! And a tail")])
+        h.host.perform(result.commands)
+        XCTAssertEqual(h.host.document, "Hello This is sentence number 1! And a tail")
+        XCTAssertEqual(h.host.markedLength, 0)
     }
 
     func testARewriteIsRefusedWhenTheFieldNoLongerEndsWithTheCommittedText() {

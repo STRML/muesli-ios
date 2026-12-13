@@ -78,11 +78,12 @@ struct LiveTypingScheduler {
 @MainActor
 final class KeyboardLiveTyper {
     /// How long a marked write may take to show in the proxy's context before the host is called unsupported.
-    static let probeTimeout: TimeInterval = 0.35
+    static let probeTimeout: TimeInterval = 0.25
     /// How soon after a write the keyboard looks again, and how old a write must be before a mismatch counts: the
     /// proxy is an out-of-process snapshot and can still show the text from before the write.
-    static let settleDelay: TimeInterval = 0.3
-    private static let probePoll: TimeInterval = 0.1
+    static let settleDelay: TimeInterval = 0.12
+    /// How often the probe looks while it waits for the host to answer: two polls, 50 ms, in an unknown field.
+    static let probePoll: TimeInterval = 0.025
 
     var host: LiveTypingHost?
     var isEnabled = true
@@ -109,6 +110,10 @@ final class KeyboardLiveTyper {
     /// Fields whose host wrote its own text back over our marked words. Later dictations there use the strip from
     /// the start instead of typing words that vanish.
     private var rewritingDocuments: Set<UUID> = []
+    /// Fields that took marked words and showed them. Later dictations type from the first partial with no probe.
+    /// Most recently proven last, and capped so a long session cannot grow it without bound.
+    private var verifiedDocuments: [UUID] = []
+    private static let verifiedDocumentLimit = 64
 
     // MARK: Streaming words
 
@@ -119,12 +124,14 @@ final class KeyboardLiveTyper {
             endSessionForNewRequest()
             lastUpdatedAt = nil
             let base = host.snapshot()
+            let documentID = base.documentID
             session = LiveTypingSession(
                 requestID: requestID,
                 base: base,
-                isEnabled: isEnabled && !(base.documentID.map(rewritingDocuments.contains) ?? false),
+                isEnabled: isEnabled && !(documentID.map(rewritingDocuments.contains) ?? false),
                 hasHost: true,
-                isRewrite: isRewrite
+                isRewrite: isRewrite,
+                skipProbe: documentID.map { verifiedDocuments.contains($0) } ?? false
             )
         }
         // An older update must never overwrite a newer one.
@@ -155,7 +162,8 @@ final class KeyboardLiveTyper {
 
     // MARK: Watching the field
 
-    /// The host reported a change (`textDidChange`, `selectionDidChange`).
+    /// The host reported a change (`textDidChange`, `selectionDidChange`). A probe takes the host's answer at once
+    /// rather than waiting out its poll, which is what makes the first dictation in a field feel immediate.
     func hostDidChange() {
         guard session?.writesToHost == true else { return }
         observe(forced: false)
@@ -165,7 +173,19 @@ final class KeyboardLiveTyper {
         guard let host, session != nil else { return }
         let settled = scheduler.now() - lastWriteAt >= Self.settleDelay
         perform(session?.observed(host.snapshot(), forced: forced, settled: settled) ?? [])
+        rememberSessionVerdict()
         if !forced, session?.phase == .live, !settled { scheduleRecheck() }
+    }
+
+    /// What the last look at the field proved: that it takes marked words, or that it cannot.
+    private func rememberSessionVerdict() {
+        guard let session, let documentID = session.documentID else { return }
+        if session.fieldCannotTakeLiveWords {
+            rewritingDocuments.insert(documentID)
+            verifiedDocuments.removeAll { $0 == documentID }
+        } else if session.phase == .live, verifiedDocuments.last != documentID {
+            rememberVerified(documentID)
+        }
     }
 
     private func scheduleRecheck() {
@@ -198,13 +218,14 @@ final class KeyboardLiveTyper {
         stopStreaming()
         guard let result = session?.final(text, snapshot: hostSnapshot) else { return .insertPlain(text) }
         perform(result.commands)
+        rememberSessionVerdict()
         return result.outcome
     }
 
     /// Backspace during a live dictation: the last dictated word comes out and the dictation goes on. False when
     /// there is nothing of the dictation to take a word from; the caller then edits the field as for any key.
     func deleteLastDictatedWord() -> Bool {
-        // The first words are marked but not yet confirmed in the field (a third of a second at most). A backspace
+        // The first words are marked but not yet confirmed in the field (a quarter second at most). A backspace
         // now would delete the user's own text and end live typing, so it waits out the probe as a no-op.
         if session?.isProbing == true { return true }
         guard let commands = session?.deleteLastWord() else { return false }
@@ -243,6 +264,12 @@ final class KeyboardLiveTyper {
     func reset() {
         endSessionForNewRequest()
         lastUpdatedAt = nil
+    }
+
+    private func rememberVerified(_ documentID: UUID) {
+        verifiedDocuments.removeAll { $0 == documentID }
+        verifiedDocuments.append(documentID)
+        if verifiedDocuments.count > Self.verifiedDocumentLimit { verifiedDocuments.removeFirst() }
     }
 
     /// Cancels every timer and forgets the throttled text, so nothing more is written for the session.
@@ -286,9 +313,6 @@ final class KeyboardLiveTyper {
         }
         if wrote { lastWriteAt = scheduler.now() }
         guard let session else { return }
-        if session.fieldCannotTakeLiveWords, let documentID = session.documentID {
-            rewritingDocuments.insert(documentID)
-        }
         if session.isProbing {
             scheduleProbeChecks()
         } else if session.phase == .live, wrote {

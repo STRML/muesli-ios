@@ -80,6 +80,19 @@ enum LiveTypingText {
         wordRanges(text).map { folded(String(text[$0])) }
     }
 
+    /// How many leading characters `lhs` and `rhs` share, so a final pass can delete only what it changed.
+    static func commonPrefixLength(_ lhs: String, _ rhs: String) -> Int {
+        var length = 0
+        var left = lhs.startIndex
+        var right = rhs.startIndex
+        while left < lhs.endIndex, right < rhs.endIndex, lhs[left] == rhs[right] {
+            length += 1
+            left = lhs.index(after: left)
+            right = rhs.index(after: right)
+        }
+        return length
+    }
+
     /// The `selectedRange` for `setMarkedText`: it is relative to the marked text and counts UTF-16 units. The
     /// cursor goes at the end, where the next words will be.
     static func markedSelection(for text: String) -> NSRange {

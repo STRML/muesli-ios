@@ -463,6 +463,21 @@ final class InKeyboardDictationTests: XCTestCase {
         XCTAssertFalse(InKeyboardDictationPermissionPrompt.shouldPrompt(
             isRecording: false, microphone: .granted, speech: .denied))
     }
+
+    // Apple Speech's final result has seconds left to add anything once words are heard; an empty transcript
+    // gets the full wait in case a first result is still coming.
+    func testTheFinalResultWaitIsShorterOnceWordsAreHeard() {
+        XCTAssertEqual(InKeyboardDictationSession.finalResultTimeout(forTranscript: ""), .seconds(4))
+        XCTAssertEqual(InKeyboardDictationSession.finalResultTimeout(forTranscript: "Hello"), .seconds(1.5))
+    }
+
+    func testRecordedPCMConvertsToUnitRangeFloats() async {
+        let floats = await InKeyboardDictationSession.floats(from: [0, Int16.max, Int16.min])
+        XCTAssertEqual(floats.count, 3)
+        XCTAssertEqual(floats[0], 0, accuracy: 1e-6)
+        XCTAssertEqual(floats[1], 1, accuracy: 1e-5)
+        XCTAssertEqual(floats[2], Float(Int16.min) / Float(Int16.max), accuracy: 1e-6)
+    }
 }
 
 @MainActor

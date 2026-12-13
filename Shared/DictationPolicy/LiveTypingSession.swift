@@ -124,6 +124,7 @@ struct LiveTypingSession: Sendable {
         isEnabled: Bool,
         hasHost: Bool,
         isRewrite: Bool,
+        skipProbe: Bool = false,
         chunkThreshold: Int = LiveTypingText.chunkThreshold
     ) {
         self.requestID = requestID
@@ -138,6 +139,10 @@ struct LiveTypingSession: Sendable {
         } else if !base.selection.isEmpty {
             // Marking would replace the selection, and Cancel could not put it back.
             phase = .stripOnly(.selection)
+        } else if skipProbe {
+            // This field took marked words in an earlier dictation, so the first partial goes in on frame one.
+            // `observeAttachment` still catches a field that has stopped taking them since.
+            phase = .live
         }
     }
 
@@ -491,17 +496,22 @@ struct LiveTypingSession: Sendable {
         }
         if text.hasPrefix(committed) {
             let rest = String(text.dropFirst(committed.count))
-            let commands: [LiveTypingCommand] = rest.isEmpty ? [.clearMarked] : [.setMarked(rest), .unmark]
+            let commands: [LiveTypingCommand] = rest == marked ? [.unmark] : [.setMarked(rest), .unmark]
             return LiveTypingFinal(commands: commands, outcome: .replacedInPlace)
         }
-        // The final revised words that were already committed: delete them and type the final, if the field
-        // still ends with exactly what this session put there. Not atomic, and the host sees each deletion.
-        let count = mirroredText.count
-        guard count <= LiveTypingText.maxRewriteDelete,
+        // The final revised words that were already committed: only the tail that changed has to go, so a
+        // capitalization or punctuation fix near the end costs a handful of proxy calls, not one per character.
+        // Still only when the field ends with exactly what this session put there.
+        let keep = LiveTypingText.commonPrefixLength(mirroredText, text)
+        let deleteCount = mirroredText.count - keep
+        guard deleteCount <= LiveTypingText.maxRewriteDelete,
               LiveTypingText.contextEnds(with: mirroredText, in: snapshot.before)
         else {
             return LiveTypingFinal(commands: [.unmark], outcome: .withheld(.rewrite))
         }
-        return LiveTypingFinal(commands: [.unmark, .deleteBackward(count), .insert(text)], outcome: .replacedInPlace)
+        return LiveTypingFinal(
+            commands: [.unmark, .deleteBackward(deleteCount), .insert(String(text.dropFirst(keep)))],
+            outcome: .replacedInPlace
+        )
     }
 }

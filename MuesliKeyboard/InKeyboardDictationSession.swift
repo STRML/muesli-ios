@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import Speech
@@ -191,6 +192,8 @@ extension InKeyboardModelTranscribing {
 final class InKeyboardDictationSession: InKeyboardDictating {
     static let engineIdentifier = "apple-speech-keyboard"
     private static let finalResultTimeout: Duration = .seconds(4)
+    /// Once words are already heard, the final result has only this long to add anything.
+    private static let finalResultTimeoutWithText: Duration = .seconds(1.5)
 
     private let capture = WebAudioCapture()
     private let recognizer: SFSpeechRecognizer?
@@ -276,7 +279,9 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         self.handlers = handlers
         transcript = InKeyboardTranscriptAccumulator()
         didStartCapture = false
-        modelSamples = usesModel ? [] : nil
+        modelSamples = usesModel ? [Int16]() : nil
+        // Two seconds up front: the first buffers would otherwise grow the array step by step.
+        modelSamples?.reserveCapacity(Int(WebAudioCapture.sampleRate) * 2)
         if let model, usesModel {
             maximumModelSamples = Int(model.maximumAudioSeconds * WebAudioCapture.sampleRate)
         }
@@ -344,8 +349,8 @@ final class InKeyboardDictationSession: InKeyboardDictating {
     private func append(_ data: Data, rms: Float) {
         handlers?.onLevel(Double(min(max(rms * 8, 0), 1)))
         let frames = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
-        if frames > 0, modelSamples != nil, !modelSamplesOverflowed, !modelSamplesReachedLimit {
-            let total = modelSamples!.count + Int(frames)
+        if frames > 0, let captured = modelSamples, !modelSamplesOverflowed, !modelSamplesReachedLimit {
+            let total = captured.count + Int(frames)
             if total > maximumModelSamples || !hasRoomForModelAudio(samples: total) {
                 if request == nil {
                     // Only the keyboard model is transcribing, so there is no
@@ -365,7 +370,8 @@ final class InKeyboardDictationSession: InKeyboardDictating {
                 }
             } else {
                 data.withUnsafeBytes { raw in
-                    modelSamples!.append(contentsOf: raw.bindMemory(to: Int16.self))
+                    guard let base = raw.bindMemory(to: Int16.self).baseAddress else { return }
+                    modelSamples?.append(contentsOf: UnsafeBufferPointer(start: base, count: Int(frames)))
                 }
             }
         }
@@ -412,11 +418,18 @@ final class InKeyboardDictationSession: InKeyboardDictating {
     /// it, but don't let a missing one strand the keyboard in "Transcribing".
     private func waitForAppleFinal() {
         finalResultTimeoutTask?.cancel()
+        let timeout = Self.finalResultTimeout(forTranscript: transcript.text)
         finalResultTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.finalResultTimeout)
+            try? await Task.sleep(for: timeout)
             guard !Task.isCancelled, let self else { return }
             self.complete(with: self.transcript.text, engine: Self.engineIdentifier)
         }
+    }
+
+    /// Words already heard only need a moment to be finalized; an empty transcript gets the full wait in case
+    /// anything is still coming.
+    static func finalResultTimeout(forTranscript text: String) -> Duration {
+        text.isEmpty ? finalResultTimeout : finalResultTimeoutWithText
     }
 
     /// Parakeet writes the final text; Apple Speech's transcript so far is the
@@ -430,7 +443,7 @@ final class InKeyboardDictationSession: InKeyboardDictating {
         // Apple Speech's transcript is the fallback: running, or already heard.
         let hasFallback = task != nil || !transcript.text.isEmpty
         modelTranscriptionTask = Task { @MainActor [weak self] in
-            let floats = samples.map { Float($0) / Float(Int16.max) }
+            let floats = await Self.floats(from: samples)
             let result: Result<InKeyboardModelTranscript, Error>
             do {
                 result = .success(try await model.transcribe(floats, requiresHeadroom: hasFallback))
@@ -460,6 +473,22 @@ final class InKeyboardDictationSession: InKeyboardDictating {
                 self.complete(with: self.transcript.text, engine: Self.engineIdentifier)
             }
         }
+    }
+
+    /// Int16 PCM as the Float samples the model wants, off the main actor: a minute of audio is a million samples,
+    /// and converting them on the main actor at Stop would hitch the keyboard for the length of the conversion.
+    /// `nonisolated async` runs on the global executor, and `vDSP` converts vectorised.
+    nonisolated static func floats(from samples: [Int16]) async -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        var floats = [Float](repeating: 0, count: samples.count)
+        var scale = 1 / Float(Int16.max)
+        samples.withUnsafeBufferPointer { input in
+            floats.withUnsafeMutableBufferPointer { output in
+                vDSP_vflt16(input.baseAddress!, 1, output.baseAddress!, 1, vDSP_Length(samples.count))
+                vDSP_vsmul(output.baseAddress!, 1, &scale, output.baseAddress!, 1, vDSP_Length(samples.count))
+            }
+        }
+        return floats
     }
 
     private func handleRecognition(_ update: RecognitionUpdate) {

@@ -1,11 +1,11 @@
 import Foundation
 
-/// Coalesces streaming updates so the host field is written at most about six times a second.
+/// Coalesces streaming updates so the host field is written at most once a frame, 30 times a second.
 ///
 /// The latest text always wins and updates are never reordered: a burst inside the window leaves one pending
 /// write, which the caller performs when the window closes.
 struct LiveTypingThrottle: Sendable {
-    static let minInterval: TimeInterval = 1.0 / 6.0
+    static let minInterval: TimeInterval = 1.0 / 30.0
     private static let slack: TimeInterval = 1e-9
 
     enum Decision: Equatable, Sendable {
