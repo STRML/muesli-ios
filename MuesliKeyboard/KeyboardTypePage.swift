@@ -225,7 +225,7 @@ private struct KeyboardKeyGridSection: View {
             KeyboardTouchPlaneOverlay(
                 rows: rows,
                 isSwipeEnabled: grid.page == .letters,
-                onAction: { action in typing.perform(action) },
+                onAction: { action, touch in typing.perform(action, at: touch) },
                 onSwipe: { points in typing.performSwipe(points) }
             )
             .accessibilityHidden(true)
@@ -428,9 +428,46 @@ private struct TypingKeyRow<Content: View>: View {
 }
 
 private enum TypingKeyPalette {
-    static let letterFill = Color.adaptive(dark: 0x454A54, light: 0xFFFFFF)
-    static let specialFill = Color.adaptive(dark: 0x2C3039, light: 0xD3DAE6)
-    static let faceShadow = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.42, light: .black, lightAlpha: 0.22)
+    static let cornerRadius: CGFloat = 8.5
+
+    // Option A — Native+ Sculpted Glass (Dark + Light adaptive)
+    static let letterTop = Color.adaptiveAlpha(
+        dark: UIColor(red: 102/255, green: 108/255, blue: 120/255, alpha: 1), darkAlpha: 0.88,
+        light: UIColor.white, lightAlpha: 0.98
+    )
+    static let letterBottom = Color.adaptiveAlpha(
+        dark: UIColor(red: 76/255, green: 81/255, blue: 92/255, alpha: 1), darkAlpha: 0.92,
+        light: UIColor(red: 243/255, green: 245/255, blue: 249/255, alpha: 1), lightAlpha: 0.98
+    )
+    static let specialTop = Color.adaptiveAlpha(
+        dark: UIColor(red: 64/255, green: 69/255, blue: 80/255, alpha: 1), darkAlpha: 0.88,
+        light: UIColor(red: 217/255, green: 223/255, blue: 234/255, alpha: 1), lightAlpha: 0.95
+    )
+    static let specialBottom = Color.adaptiveAlpha(
+        dark: UIColor(red: 46/255, green: 50/255, blue: 59/255, alpha: 1), darkAlpha: 0.94,
+        light: UIColor(red: 199/255, green: 207/255, blue: 221/255, alpha: 1), lightAlpha: 0.96
+    )
+    static let accentTop = Color(red: 100/255, green: 160/255, blue: 255/255)
+    static let accentBottom = Color(red: 68/255, green: 131/255, blue: 245/255)
+
+    static let letterRimTop = Color.adaptiveAlpha(dark: .white, darkAlpha: 0.28, light: .white, lightAlpha: 0.95)
+    static let specialRimTop = Color.adaptiveAlpha(dark: .white, darkAlpha: 0.16, light: .white, lightAlpha: 0.70)
+    static let accentRimTop = Color.white.opacity(0.42)
+    static let rimBottom = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.24, light: .black, lightAlpha: 0.08)
+
+    static let lipShadow = Color.adaptiveAlpha(
+        dark: UIColor(red: 10/255, green: 11/255, blue: 15/255, alpha: 1), darkAlpha: 0.78,
+        light: UIColor(red: 110/255, green: 120/255, blue: 138/255, alpha: 1), lightAlpha: 0.42
+    )
+    static let accentLipShadow = Color(red: 20/255, green: 52/255, blue: 120/255).opacity(0.82)
+    static let ambientShadow = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.26, light: .black, lightAlpha: 0.10)
+    static let homingPip = Color.adaptiveAlpha(dark: .white, darkAlpha: 0.34, light: .black, lightAlpha: 0.22)
+}
+
+private enum TypingKeyStyle {
+    case letter
+    case special
+    case accent
 }
 
 /// The Record key: the primary action on a tap, and on a three-second hold the way back to the Dictate page. The
@@ -498,23 +535,23 @@ private struct KeyboardTypeKey: View {
         case .spacer:
             Color.clear
         case .record:
-            TypingRecordKeyControl(controller: controller) { face(recordFace, fill: MuesliTheme.accent) }
+            TypingRecordKeyControl(controller: controller) { face(recordFace, style: .accent) }
                 .accessibilityLabel(recordLabel)
                 .accessibilityIdentifier("keyboard.record")
         case .backspace:
             accessibleKeyFace(
-                fill: TypingKeyPalette.specialFill,
+                style: .special,
                 action: { typing.perform(.backspace) }
             ) {
                 Image(systemName: "delete.left").font(.system(size: 19, weight: .medium))
             }
             .accessibilityLabel("Delete")
         case .globe:
-            face(Image(systemName: "globe").font(.system(size: 19, weight: .medium)), fill: TypingKeyPalette.specialFill)
+            face(Image(systemName: "globe").font(.system(size: 19, weight: .medium)), style: .special)
                 .overlay(KeyboardGlobeTouchOverlay(controller: controller))
         case .shift:
             accessibleKeyFace(
-                fill: grid.shift == .off ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
+                style: grid.shift == .off ? .special : .letter,
                 action: { typing.perform(.shift) }
             ) {
                 Image(systemName: shiftSymbol).font(.system(size: 19, weight: .medium))
@@ -522,31 +559,36 @@ private struct KeyboardTypeKey: View {
             .accessibilityLabel("Shift")
             .accessibilityValue(shiftValue)
         case .space:
-            accessibleKeyFace(fill: TypingKeyPalette.letterFill, action: { typing.perform(.space) }) {
-                Text("space").font(.system(size: 16))
+            accessibleKeyFace(style: .letter, action: { typing.perform(.space) }) {
+                Text("space").font(.system(size: 16, weight: .regular))
             }
             .accessibilityLabel("Space")
         case .returnKey:
             accessibleKeyFace(
-                fill: key.isProminent ? MuesliTheme.accent : TypingKeyPalette.specialFill,
+                style: key.isProminent ? .accent : .special,
                 action: { typing.perform(.returnKey) }
             ) {
-                Text(key.label).font(.system(size: 16, weight: key.isProminent ? .semibold : .regular))
+                Text(key.label).font(.system(size: 16, weight: key.isProminent ? .semibold : .medium))
             }
             .foregroundStyle(key.isProminent ? Color.white : MuesliTheme.textPrimary)
             .opacity(grid.isReturnEnabled ? 1 : 0.45)
             .accessibilityLabel(key.label)
         case .switchPage:
-            accessibleKeyFace(fill: TypingKeyPalette.specialFill, action: { typing.perform(key.action) }) {
-                Text(key.label).font(.system(size: 16))
+            accessibleKeyFace(style: .special, action: { typing.perform(key.action) }) {
+                Text(key.label).font(.system(size: 16, weight: .medium))
             }
             .accessibilityLabel(key.label)
         case .character(let text):
+            let isLowercaseLetter = text.count == 1 && text.first?.isLowercase == true
+            let showsHomingPip = text.count == 1 && (text.lowercased() == "f" || text.lowercased() == "j")
             accessibleKeyFace(
-                fill: key.isSpecial ? TypingKeyPalette.specialFill : TypingKeyPalette.letterFill,
+                style: key.isSpecial ? .special : .letter,
+                showsHomingPip: showsHomingPip,
                 action: { typing.perform(.character(text)) }
             ) {
-                Text(key.label).font(.system(size: 22))
+                Text(key.label)
+                    .font(.system(size: 22.5, weight: .regular))
+                    .offset(y: isLowercaseLetter ? -1.0 : 0)
             }
             .accessibilityLabel(text)
         }
@@ -555,24 +597,69 @@ private struct KeyboardTypeKey: View {
     /// Painted face for keys owned by `KeyboardTouchPlaneOverlay`: zero SwiftUI gesture or animation state,
     /// while preserving full VoiceOver traits and actions.
     private func accessibleKeyFace<Label: View>(
-        fill: Color,
+        style: TypingKeyStyle,
+        showsHomingPip: Bool = false,
         action: @escaping () -> Void,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        face(label(), fill: fill)
+        face(label(), style: style, showsHomingPip: showsHomingPip)
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { action() }
     }
 
-    /// The painted key, flush to the outer horizontal edge on leading/trailing keys so the keyboard fills
-    /// its container edge-to-edge while preserving inter-key gutters.
-    private func face(_ content: some View, fill: Color) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+    /// Option A — Native+ Sculpted Glass keycap: overhead sheen gradient, crisp top specular catchlight rim,
+    /// grounded 1.8 pt physical bottom lip, subtle F/J tactile homing pips, and flush outer horizontal edges.
+    private func face(_ content: some View, style: TypingKeyStyle, showsHomingPip: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: TypingKeyPalette.cornerRadius, style: .continuous)
+        let topColor: Color = switch style {
+        case .letter: TypingKeyPalette.letterTop
+        case .special: TypingKeyPalette.specialTop
+        case .accent: TypingKeyPalette.accentTop
+        }
+        let bottomColor: Color = switch style {
+        case .letter: TypingKeyPalette.letterBottom
+        case .special: TypingKeyPalette.specialBottom
+        case .accent: TypingKeyPalette.accentBottom
+        }
+        let topRim: Color = switch style {
+        case .letter: TypingKeyPalette.letterRimTop
+        case .special: TypingKeyPalette.specialRimTop
+        case .accent: TypingKeyPalette.accentRimTop
+        }
+        let lipColor: Color = style == .accent ? TypingKeyPalette.accentLipShadow : TypingKeyPalette.lipShadow
+
         return content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(shape.fill(fill))
-            .shadow(color: TypingKeyPalette.faceShadow, radius: 0, x: 0, y: 1)
+            .overlay(alignment: .bottom) {
+                if showsHomingPip {
+                    Capsule()
+                        .fill(TypingKeyPalette.homingPip)
+                        .frame(width: 10, height: 1.6)
+                        .padding(.bottom, 5)
+                }
+            }
+            .background(
+                shape.fill(
+                    LinearGradient(
+                        colors: [topColor, bottomColor],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [topRim, Color.clear, TypingKeyPalette.rimBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+            )
+            .shadow(color: lipColor, radius: 0, x: 0, y: 1.8)
+            .shadow(color: TypingKeyPalette.ambientShadow, radius: 2.5, x: 0, y: 2.5)
             .padding(.leading, isLeadingEdge ? 0 : Self.faceInset)
             .padding(.trailing, isTrailingEdge ? 0 : Self.faceInset)
             .padding(.vertical, CGFloat(TypingMetrics.rowSpacing) / 2)

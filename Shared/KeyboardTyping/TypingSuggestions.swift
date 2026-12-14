@@ -90,6 +90,7 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
     private let makeChecker: () -> TypingSpellChecking
     private let languageCandidates: () -> [String]
     private let limit: Int
+    private let personalLM: TypingPersonalLM?
     private var checker: TypingSpellChecking?
     private var lexicon: [TypingLexiconEntry] = []
     private var ignoredWords = Set<String>()
@@ -100,11 +101,13 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
     init(
         makeChecker: @escaping () -> TypingSpellChecking,
         languageCandidates: @escaping () -> [String],
-        limit: Int = 3
+        limit: Int = 3,
+        personalLM: TypingPersonalLM? = nil
     ) {
         self.makeChecker = makeChecker
         self.languageCandidates = languageCandidates
         self.limit = limit
+        self.personalLM = personalLM
     }
 
     var hasCreatedChecker: Bool { checker != nil }
@@ -150,6 +153,7 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
     func corrections(forCompletedWord word: String) -> [TypingSuggestion] {
         let lowered = word.lowercased()
         guard !word.isEmpty, !word.contains("'"), !word.contains("\u{2019}"),
+              !TypingUncensoredLexicon.isProtected(word),
               !lexicon.contains(where: { $0.userInput.lowercased() == lowered })
         else { return [] }
         guard let language = resolvedLanguage() else { return [] }
@@ -159,6 +163,11 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
                 candidates.append(contraction)
             } else if let typoFix = TypingCommonTypos.correction(for: word) {
                 candidates.append(typoFix)
+            } else if let uncensored = TypingUncensoredLexicon.uncensoredTypoMap[lowered] {
+                candidates.append(matchCase(uncensored, to: word))
+            }
+            for personal in personalLM?.personalCandidates(for: word) ?? [] {
+                candidates.append(matchCase(personal, to: word))
             }
         }
         let checker = resolvedChecker()
@@ -188,15 +197,26 @@ final class TypingSuggestionBuilder: TypingSuggestionSource {
         let completions = checker.completions(forPartial: partial, language: language)
             .map { TypingSuggestion(text: matchCase($0, to: partial), kind: .completion) }
         var tableFix: [TypingSuggestion] = []
-        if TypingLanguageResolver.baseCode(of: language) == "en" {
+        let lowered = partial.lowercased()
+        let isEnglish = TypingLanguageResolver.baseCode(of: language) == "en"
+        if isEnglish {
             if let contraction = TypingContractions.correction(for: partial) {
                 tableFix.append(TypingSuggestion(text: contraction, kind: .correction))
             } else if let typoFix = TypingCommonTypos.correction(for: partial) {
                 tableFix.append(TypingSuggestion(text: typoFix, kind: .correction))
+            } else if let uncensored = TypingUncensoredLexicon.uncensoredTypoMap[lowered] {
+                tableFix.append(TypingSuggestion(text: matchCase(uncensored, to: partial), kind: .correction))
             }
         }
-        guard checker.isMisspelled(partial, language: language) else {
+        let isProtected = TypingUncensoredLexicon.isProtected(partial)
+            || (personalLM?.unigramCount(of: partial) ?? 0) >= 2
+        guard !isProtected, checker.isMisspelled(partial, language: language) else {
             return tableFix + completions
+        }
+        if isEnglish {
+            if let personal = personalLM?.personalCandidates(for: partial).first {
+                tableFix.append(TypingSuggestion(text: matchCase(personal, to: partial), kind: .correction))
+            }
         }
         let guesses = checker.guesses(forWord: partial, language: language)
             .map { TypingSuggestion(text: matchCase($0, to: partial), kind: .correction) }

@@ -1952,6 +1952,7 @@ final class KeyboardController {
         switch liveTyper.final(text, requestID: requestID) {
         case .replacedInPlace:
             lastInsertedCharacterCount = text.count
+            typing.ingestDictatedText(text)
             typing.engine.noteExternalInsertion()
             MuesliHaptics.dictationLiveCorrected()
             return nil
@@ -1968,6 +1969,7 @@ final class KeyboardController {
     /// autocorrect undo is retired.
     func insertDictatedText(_ text: String) {
         insertText(text)
+        typing.ingestDictatedText(text)
         typing.engine.noteExternalInsertion()
     }
 

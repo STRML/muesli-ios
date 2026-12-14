@@ -13,7 +13,7 @@ import UIKit
 struct KeyboardTouchPlaneOverlay: UIViewRepresentable {
     let rows: [[TypingKey]]
     let isSwipeEnabled: Bool
-    let onAction: @MainActor (TypingKeyAction) -> Void
+    let onAction: @MainActor (TypingKeyAction, TypingTouchPoint?) -> Void
     let onSwipe: @MainActor ([TypingSwipePoint]) -> Void
 
     func makeUIView(context: Context) -> KeyboardTouchPlaneView {
@@ -34,15 +34,19 @@ struct KeyboardTouchPlaneOverlay: UIViewRepresentable {
 }
 
 @MainActor
-final class KeyboardTouchPlaneView: UIView {
+final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
+    /// Opts into Apple's native system key-click audio when the user's Keyboard Sound setting & ringer are on.
+    var enableInputClicksWhenVisible: Bool { true }
+
     var rows: [[TypingKey]] = []
     var isSwipeEnabled = true
-    var onAction: (@MainActor (TypingKeyAction) -> Void)?
+    var onAction: (@MainActor (TypingKeyAction, TypingTouchPoint?) -> Void)?
     var onSwipe: (@MainActor ([TypingSwipePoint]) -> Void)?
 
     private struct ActiveTouch {
         var key: TypingKey
         var faceRect: CGRect
+        var lastPoint: CGPoint
         var hasCommitted: Bool
         var isCancelled: Bool
         let isLockedToKey: Bool
@@ -50,7 +54,7 @@ final class KeyboardTouchPlaneView: UIView {
         var rawPoints: [CGPoint]
         var totalTravel: CGFloat
         var visitedLetterIDs: Set<String>
-        let highlightView: UIView
+        let highlightView: PressedKeycapView
         var calloutView: KeyCalloutView?
     }
 
@@ -106,13 +110,13 @@ final class KeyboardTouchPlaneView: UIView {
             // earlier key right now so rapid overlapping thumb typing never drops or scrambles letters.
             commitRolloverTouches(excluding: ObjectIdentifier(touch))
 
-            MuesliHaptics.play(feedback(for: hit.key.action))
+            MuesliHaptics.play(feedback(for: hit.key.action), at: point, playAudioClick: true)
 
             let id = ObjectIdentifier(touch)
             let immediate = firesOnTouchDown(hit.key.action)
             let locked = isLockedKey(hit.key.action)
 
-            let highlight = makeHighlightView(frame: hit.faceRect, for: hit.key)
+            let highlight = makePressedKeycapView(frame: hit.faceRect, for: hit.key)
             addSubview(highlight)
 
             var callout: KeyCalloutView?
@@ -129,6 +133,7 @@ final class KeyboardTouchPlaneView: UIView {
             activeTouches[id] = ActiveTouch(
                 key: hit.key,
                 faceRect: hit.faceRect,
+                lastPoint: point,
                 hasCommitted: immediate,
                 isCancelled: false,
                 isLockedToKey: locked,
@@ -141,9 +146,9 @@ final class KeyboardTouchPlaneView: UIView {
             )
 
             if hit.key.action == .backspace {
-                startBackspaceRepeat(owner: id)
+                startBackspaceRepeat(owner: id, at: point)
             } else if immediate {
-                onAction?(hit.key.action)
+                onAction?(hit.key.action, nil)
             }
         }
     }
@@ -221,6 +226,7 @@ final class KeyboardTouchPlaneView: UIView {
             }
 
             // Smooth finger-slide tracking across character keys (like native iOS).
+            active.lastPoint = point
             if let hit,
                case .character = hit.key.action,
                hit.key.id != active.key.id {
@@ -228,7 +234,11 @@ final class KeyboardTouchPlaneView: UIView {
                 active.faceRect = hit.faceRect
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                active.highlightView.frame = hit.faceRect
+                active.highlightView.update(
+                    frame: hit.faceRect,
+                    label: hit.key.label,
+                    isDark: traitCollection.userInterfaceStyle == .dark
+                )
                 CATransaction.commit()
                 if let callout = active.calloutView {
                     callout.update(label: hit.key.label, isDark: traitCollection.userInterfaceStyle == .dark)
@@ -259,7 +269,9 @@ final class KeyboardTouchPlaneView: UIView {
             }
             dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: !active.isCancelled)
             if !active.hasCommitted, !active.isCancelled {
-                onAction?(active.key.action)
+                let endPoint = touch.location(in: self)
+                let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: endPoint)
+                onAction?(active.key.action, touchCoord)
             }
         }
     }
@@ -291,8 +303,20 @@ final class KeyboardTouchPlaneView: UIView {
             activeTouches[id] = active
             active.highlightView.alpha = 0
             active.calloutView?.alpha = 0
-            onAction?(active.key.action)
+            let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: active.lastPoint)
+            onAction?(active.key.action, touchCoord)
         }
+    }
+
+    private func normalizedLetterTouchPoint(for action: TypingKeyAction, at point: CGPoint) -> TypingTouchPoint? {
+        guard case .character(let text) = action, text.count == 1, text.first?.isLetter == true else { return nil }
+        guard bounds.width > 0, bounds.height > 0, !rows.isEmpty else { return nil }
+        let rowHeight = bounds.height / CGFloat(rows.count)
+        let letterGridHeight = rowHeight * 3
+        guard letterGridHeight > 0 else { return nil }
+        let nx = Double(min(max(point.x / bounds.width, 0), 1) * 10)
+        let ny = Double(min(max(point.y / letterGridHeight, 0), 1) * 3)
+        return TypingTouchPoint(x: nx, y: ny)
     }
 
     private func normalizeSwipePath(_ points: [CGPoint]) -> [TypingSwipePoint] {
@@ -307,17 +331,17 @@ final class KeyboardTouchPlaneView: UIView {
         }
     }
 
-    private func startBackspaceRepeat(owner: ObjectIdentifier) {
+    private func startBackspaceRepeat(owner: ObjectIdentifier, at point: CGPoint) {
         stopBackspaceRepeat()
         backspaceRepeatOwner = owner
-        onAction?(.backspace)
+        onAction?(.backspace, nil)
         let delay = DispatchWorkItem { [weak self] in
             guard let self, self.backspaceRepeatOwner == owner else { return }
             self.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.backspaceRepeatOwner == owner else { return }
-                    MuesliHaptics.play(.deleteRepeat)
-                    self.onAction?(.backspace)
+                    MuesliHaptics.play(.deleteRepeat, at: point, playAudioClick: true)
+                    self.onAction?(.backspace, nil)
                 }
             }
             if let timer = self.backspaceRepeatTimer {
@@ -383,42 +407,38 @@ final class KeyboardTouchPlaneView: UIView {
 
     private func feedback(for action: TypingKeyAction) -> MuesliHaptics.KeyFeedback {
         switch action {
+        case .space: .space
+        case .backspace: .backspace
         case .shift, .switchPage, .returnKey: .modifier
         default: .tap
         }
     }
 
-    private func makeHighlightView(frame: CGRect, for key: TypingKey) -> UIView {
-        let view = UIView(frame: frame)
-        view.isUserInteractionEnabled = false
-        view.layer.cornerRadius = 6
-        view.layer.cornerCurve = .continuous
+    private func makePressedKeycapView(frame: CGRect, for key: TypingKey) -> PressedKeycapView {
         let isDark = traitCollection.userInterfaceStyle == .dark
+        let kind: PressedKeycapView.Kind
         if case .character = key.action, !key.isSpecial {
-            view.backgroundColor = isDark
-                ? UIColor.white.withAlphaComponent(0.16)
-                : UIColor.black.withAlphaComponent(0.08)
+            kind = .letter(key.label)
         } else if key.isProminent {
-            view.backgroundColor = UIColor.black.withAlphaComponent(0.16)
+            kind = .prominent
         } else {
-            view.backgroundColor = isDark
-                ? UIColor.white.withAlphaComponent(0.18)
-                : UIColor.white.withAlphaComponent(0.55)
+            kind = .special
         }
-        return view
+        return PressedKeycapView(frame: frame, kind: kind, isDark: isDark)
     }
 
-    private func dismissVisuals(highlight: UIView, callout: KeyCalloutView?, animated: Bool) {
+    private func dismissVisuals(highlight: PressedKeycapView, callout: KeyCalloutView?, animated: Bool) {
         guard animated else {
             highlight.removeFromSuperview()
             callout?.removeFromSuperview()
             return
         }
         UIView.animate(
-            withDuration: 0.055,
+            withDuration: 0.065,
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction]
         ) {
+            highlight.transform = .identity
             highlight.alpha = 0
             callout?.alpha = 0
         } completion: { _ in
@@ -428,19 +448,132 @@ final class KeyboardTouchPlaneView: UIView {
     }
 }
 
-/// Native-style floating keycap bubble shown directly above a pressed letter key.
+/// Option A — Physical press-down cap overlay: shifts 1.6 pt downward on touch-down to close the bottom key lip
+/// with a subtle darkened inner-bevel shade, so keys visibly depress into the deck with zero SwiftUI diffing.
+@MainActor
+private final class PressedKeycapView: UIView {
+    enum Kind {
+        case letter(String)
+        case special
+        case prominent
+    }
+
+    private let gradientLayer = CAGradientLayer()
+    private let labelView = UILabel()
+    private let kind: Kind
+
+    init(frame: CGRect, kind: Kind, isDark: Bool) {
+        self.kind = kind
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        layer.cornerRadius = 8.5
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        layer.addSublayer(gradientLayer)
+
+        if case .letter(let text) = kind {
+            labelView.text = text
+            labelView.textAlignment = .center
+            labelView.font = .systemFont(ofSize: 22.5, weight: .regular)
+            addSubview(labelView)
+        }
+
+        applyStyle(isDark: isDark)
+        layoutContent()
+        // Instant 1.6 pt downward physical travel into the key skirt.
+        transform = CGAffineTransform(translationX: 0, y: 1.6)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(frame newFrame: CGRect, label: String, isDark: Bool) {
+        transform = .identity
+        frame = newFrame
+        if case .letter = kind {
+            labelView.text = label
+        }
+        applyStyle(isDark: isDark)
+        layoutContent()
+        transform = CGAffineTransform(translationX: 0, y: 1.6)
+    }
+
+    private func layoutContent() {
+        gradientLayer.frame = bounds
+        if labelView.superview != nil {
+            let isLower = (labelView.text?.count == 1) && (labelView.text?.first?.isLowercase == true)
+            labelView.frame = bounds.offsetBy(dx: 0, dy: isLower ? -1.0 : 0)
+        }
+    }
+
+    private func applyStyle(isDark: Bool) {
+        switch kind {
+        case .letter:
+            if isDark {
+                gradientLayer.colors = [
+                    UIColor(red: 74/255, green: 79/255, blue: 90/255, alpha: 0.96).cgColor,
+                    UIColor(red: 64/255, green: 69/255, blue: 79/255, alpha: 0.98).cgColor,
+                ]
+                layer.borderWidth = 0.75
+                layer.borderColor = UIColor.black.withAlphaComponent(0.32).cgColor
+                labelView.textColor = .white
+            } else {
+                gradientLayer.colors = [
+                    UIColor(red: 226/255, green: 230/255, blue: 238/255, alpha: 0.98).cgColor,
+                    UIColor(red: 234/255, green: 238/255, blue: 245/255, alpha: 0.98).cgColor,
+                ]
+                layer.borderWidth = 0.75
+                layer.borderColor = UIColor.black.withAlphaComponent(0.10).cgColor
+                labelView.textColor = UIColor(white: 0.08, alpha: 1)
+            }
+        case .prominent:
+            gradientLayer.colors = [
+                UIColor.black.withAlphaComponent(0.20).cgColor,
+                UIColor.black.withAlphaComponent(0.12).cgColor,
+            ]
+            layer.borderWidth = 0
+        case .special:
+            if isDark {
+                gradientLayer.colors = [
+                    UIColor.black.withAlphaComponent(0.24).cgColor,
+                    UIColor.white.withAlphaComponent(0.06).cgColor,
+                ]
+                layer.borderWidth = 0.5
+                layer.borderColor = UIColor.black.withAlphaComponent(0.28).cgColor
+            } else {
+                gradientLayer.colors = [
+                    UIColor.black.withAlphaComponent(0.10).cgColor,
+                    UIColor.black.withAlphaComponent(0.05).cgColor,
+                ]
+                layer.borderWidth = 0.5
+                layer.borderColor = UIColor.black.withAlphaComponent(0.08).cgColor
+            }
+        }
+    }
+}
+
+/// Option A — Sculpted glass floating keycap bubble shown directly above a pressed letter key.
 @MainActor
 private final class KeyCalloutView: UIView {
+    private let gradientLayer = CAGradientLayer()
     private let labelView = UILabel()
 
     init(label: String, isDark: Bool) {
         super.init(frame: .zero)
         isUserInteractionEnabled = false
-        layer.cornerRadius = 10
+        layer.cornerRadius = 11
         layer.cornerCurve = .continuous
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOffset = CGSize(width: 0, height: 4)
-        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 7)
+        layer.shadowRadius = 12
+
+        gradientLayer.cornerRadius = 11
+        gradientLayer.cornerCurve = .continuous
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        layer.addSublayer(gradientLayer)
 
         labelView.textAlignment = .center
         labelView.font = .systemFont(ofSize: 32, weight: .regular)
@@ -456,17 +589,23 @@ private final class KeyCalloutView: UIView {
     func update(label: String, isDark: Bool) {
         labelView.text = label
         if isDark {
-            backgroundColor = UIColor(red: 0.30, green: 0.33, blue: 0.39, alpha: 1.0)
+            gradientLayer.colors = [
+                UIColor(red: 108/255, green: 114/255, blue: 128/255, alpha: 1.0).cgColor,
+                UIColor(red: 80/255, green: 86/255, blue: 99/255, alpha: 1.0).cgColor,
+            ]
             labelView.textColor = .white
-            layer.shadowOpacity = 0.45
-            layer.borderWidth = 0.5
-            layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+            layer.shadowOpacity = 0.52
+            layer.borderWidth = 0.75
+            layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
         } else {
-            backgroundColor = .white
+            gradientLayer.colors = [
+                UIColor.white.cgColor,
+                UIColor(red: 244/255, green: 246/255, blue: 250/255, alpha: 1.0).cgColor,
+            ]
             labelView.textColor = UIColor(white: 0.08, alpha: 1.0)
-            layer.shadowOpacity = 0.22
-            layer.borderWidth = 0.5
-            layer.borderColor = UIColor.black.withAlphaComponent(0.08).cgColor
+            layer.shadowOpacity = 0.24
+            layer.borderWidth = 0.75
+            layer.borderColor = UIColor.black.withAlphaComponent(0.10).cgColor
         }
     }
 
@@ -481,6 +620,7 @@ private final class KeyCalloutView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         frame = CGRect(x: x, y: y, width: popupWidth, height: popupHeight)
+        gradientLayer.frame = bounds
         labelView.frame = bounds.insetBy(dx: 4, dy: 2)
         CATransaction.commit()
     }

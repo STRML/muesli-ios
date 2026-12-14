@@ -262,6 +262,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        MuesliHaptics.suspend()
+        controller.typing.flushAdaptiveState()
         appearanceGuard.endAppearance()
         super.viewWillDisappear(animated)
 

@@ -215,7 +215,12 @@ final class TypingSwipeDecoder: @unchecked Sendable {
         }
         lock.unlock()
 
-        let built = Self.buildIndex(from: TypingSwipeLexicon.words)
+        var combined = TypingSwipeLexicon.words
+        var seen = Set(combined.map { $0.lowercased() })
+        for extra in TypingUncensoredLexicon.uncensoredExtras where seen.insert(extra.lowercased()).inserted {
+            combined.append(extra)
+        }
+        let built = Self.buildIndex(from: combined)
         lock.lock()
         if buckets == nil {
             buckets = built.buckets

@@ -88,18 +88,29 @@ final class KeyboardTypingModel {
     @ObservationIgnored let document = KeyboardTypingDocument()
     @ObservationIgnored private let builder: TypingSuggestionBuilder
     @ObservationIgnored private let autocorrector: TypingAutocorrector
+    @ObservationIgnored private let spatialModel: TypingSpatialModel
+    @ObservationIgnored private let personalLM: TypingPersonalLM
     @ObservationIgnored private(set) var engine: TypingEngine!
     @ObservationIgnored private var hasRequestedLexicon = false
     @ObservationIgnored private let languageSource = TypingLanguageSource()
     @ObservationIgnored private let autocorrectSwitch = AutocorrectSwitch()
     @ObservationIgnored private let swipeDecoder = TypingSwipeDecoder.shared
 
-    init(learnedWords: TypingLearnedWordsStoring = TypingLearnedWordsDefaults()) {
+    init(
+        learnedWords: TypingLearnedWordsStoring = TypingLearnedWordsDefaults(),
+        spatialProfile: TypingSpatialProfileStoring = TypingSpatialProfileDefaults(),
+        personalLMStore: TypingPersonalLMStoring = TypingPersonalLMDefaults()
+    ) {
         let languages = languageSource
         let autocorrectSwitch = autocorrectSwitch
+        let spatial = TypingSpatialModel(store: spatialProfile)
+        let lm = TypingPersonalLM(store: personalLMStore)
+        self.spatialModel = spatial
+        self.personalLM = lm
         builder = TypingSuggestionBuilder(
             makeChecker: { UITextCheckerAdapter() },
-            languageCandidates: { languages.candidates }
+            languageCandidates: { languages.candidates },
+            personalLM: lm
         )
         let builder = builder
         // Why a word was left alone goes to the diagnostics log: reasons, lengths and flags, never the text.
@@ -118,7 +129,9 @@ final class KeyboardTypingModel {
             // The keyboard's own defaults: they outlive a launch and need no Full Access.
             learnedWords: learnedWords,
             learnWord: { UITextChecker.learnWord($0) },
-            diagnostics: diagnostics
+            diagnostics: diagnostics,
+            spatialModel: spatial,
+            personalLM: lm
         )
         engine.completionHandler = autocorrector
         engine.diagnostics = diagnostics
@@ -188,9 +201,9 @@ final class KeyboardTypingModel {
 
     // MARK: Taps from the key views
 
-    func perform(_ action: TypingKeyAction) {
+    func perform(_ action: TypingKeyAction, at touch: TypingTouchPoint? = nil) {
         switch action {
-        case .character(let text): engine.type(text)
+        case .character(let text): engine.type(text, at: touch)
         case .space: engine.tapSpace()
         case .returnKey: engine.tapReturn()
         case .backspace: engine.tapBackspace()
@@ -198,6 +211,18 @@ final class KeyboardTypingModel {
         case .switchPage(let page): engine.switchPage(page)
         case .globe, .record, .spacer: break
         }
+    }
+
+    /// Feeds committed Muesli voice dictations into the personal LM so spoken vocabulary & phrases immediately
+    /// improve typing autocorrect and swipe decoding.
+    func ingestDictatedText(_ text: String) {
+        personalLM.ingestDictatedText(text)
+    }
+
+    /// Flushes any batched spatial-offset or personal-LM updates to disk (e.g. when the keyboard dismisses).
+    func flushAdaptiveState() {
+        spatialModel.flush()
+        personalLM.flush()
     }
 
     func accept(_ suggestion: TypingSuggestion) {

@@ -33,6 +33,22 @@ struct TypingWordCompletedEvent: Sendable, Equatable {
     let boundary: TypingBoundary
     let contextBefore: String?
     let documentIdentifier: UUID?
+    /// Normalized 2D touch coordinates (`0...10 × 0...3`) for each letter in `word`, when available.
+    let touches: [TypingTouchPoint?]
+
+    init(
+        word: String,
+        boundary: TypingBoundary,
+        contextBefore: String?,
+        documentIdentifier: UUID?,
+        touches: [TypingTouchPoint?] = []
+    ) {
+        self.word = word
+        self.boundary = boundary
+        self.contextBefore = contextBefore
+        self.documentIdentifier = documentIdentifier
+        self.touches = touches
+    }
 }
 
 @MainActor
@@ -41,9 +57,13 @@ protocol TypingWordCompletionHandling: AnyObject {
     /// carries `undo` is taken back by the next backspace.
     func wordCompleted(_ event: TypingWordCompletedEvent) -> TypingEditPlan?
     /// Read-only preview of what Space will replace `word` with, so the strip's highlighted pill matches Space.
-    func previewCorrection(forPartial word: String, contextBefore: String?) -> String?
+    func previewCorrection(forPartial word: String, contextBefore: String?, touches: [TypingTouchPoint?]) -> String?
     /// The user took a replacement back (backspace, or a tap on the original in the strip).
     func replacementWasRejected(_ undo: TypingReplacementUndo)
+    /// The user explicitly accepted a suggested replacement or completion from the strip.
+    func suggestionWasAccepted(typed: String, chosen: String, contextBefore: String?)
+    /// A word was inserted via swipe gesture (feeds personal LM & bigrams).
+    func swipedWordInserted(_ word: String, contextBefore: String?)
     /// False when the handler would not look at a word right now (the setting is off, or the field forbids
     /// it), so the engine does not report a word it could not have corrected. Defaults to true.
     var isCorrecting: Bool { get }
@@ -51,8 +71,10 @@ protocol TypingWordCompletionHandling: AnyObject {
 
 extension TypingWordCompletionHandling {
     var isCorrecting: Bool { true }
-    func previewCorrection(forPartial word: String, contextBefore: String?) -> String? { nil }
+    func previewCorrection(forPartial word: String, contextBefore: String?, touches: [TypingTouchPoint?]) -> String? { nil }
     func replacementWasRejected(_ undo: TypingReplacementUndo) {}
+    func suggestionWasAccepted(typed: String, chosen: String, contextBefore: String?) {}
+    func swipedWordInserted(_ word: String, contextBefore: String?) {}
 }
 
 struct TypingState: Sendable, Equatable {
@@ -104,6 +126,8 @@ final class TypingEngine {
     /// exactly this, so text Muesli inserted (a dictation), text pasted, a word the cursor was merely placed
     /// after, and a keystroke the proxy has not shown yet are never corrected.
     private var typedWord = ""
+    /// Normalized 2D touch samples matching each character in `typedWord`, for continuous spatial scoring.
+    private var typedWordTouches: [TypingTouchPoint?] = []
     /// The host's `contextBefore` right before the first letter of `typedWord` was typed, so delayed host echoes
     /// from earlier keystrokes during fast typing never wipe `typedWord`.
     private var typedWordStartContext: String?
@@ -255,7 +279,7 @@ final class TypingEngine {
 
     // MARK: Key taps
 
-    func type(_ text: String) {
+    func type(_ text: String, at touch: TypingTouchPoint? = nil) {
         pendingUndo = nil
         completedWord = nil
         swipedWord = nil
@@ -271,6 +295,7 @@ final class TypingEngine {
                 typedWordSyncedLength = 0
             }
             typedWord += text
+            typedWordTouches.append(touch)
         } else {
             resetTypedWord()
         }
@@ -367,6 +392,7 @@ final class TypingEngine {
             resetTypedWord()
         } else if !typedWord.isEmpty {
             typedWord.removeLast()
+            if !typedWordTouches.isEmpty { typedWordTouches.removeLast() }
             typedWordSyncedLength = min(typedWordSyncedLength, typedWord.count)
             if typedWord.isEmpty { typedWordStartContext = nil }
         }
@@ -416,6 +442,7 @@ final class TypingEngine {
         machine.didInsertCharacter()
 
         if !state.traits.isSecure {
+            completionHandler?.swipedWordInserted(primary, contextBefore: before)
             let alternatives = Array(cased.dropFirst().prefix(2))
             swipedWord = SwipedWordState(
                 insertedText: inserted,
@@ -502,6 +529,9 @@ final class TypingEngine {
         resetTypedWord()
         clearDoubleSpacePeriod()
         apply(plan)
+        if suggestion.kind == .correction || suggestion.kind == .completion {
+            completionHandler?.suggestionWasAccepted(typed: current, chosen: suggestion.text, contextBefore: before)
+        }
         refresh()
         return true
     }
@@ -529,6 +559,7 @@ final class TypingEngine {
         clearDoubleSpacePeriod()
         apply(plan)
         pendingUndo = plan.undo
+        completionHandler?.suggestionWasAccepted(typed: completed.word, chosen: suggestion.text, contextBefore: before)
         onCorrectionApplied?()
         refresh()
         return true
@@ -563,8 +594,16 @@ final class TypingEngine {
 
     private func resetTypedWord() {
         typedWord = ""
+        typedWordTouches.removeAll(keepingCapacity: true)
         typedWordStartContext = nil
         typedWordSyncedLength = 0
+    }
+
+    private func touchesForWord(_ word: String) -> [TypingTouchPoint?] {
+        guard typedWordTouches.count == typedWord.count, !word.isEmpty else { return [] }
+        let leadingTrimmed = typedWord.count - word.count
+        guard leadingTrimmed >= 0, leadingTrimmed + word.count <= typedWordTouches.count else { return [] }
+        return Array(typedWordTouches[leadingTrimmed..<(leadingTrimmed + word.count)])
     }
 
     private func clearDoubleSpacePeriod() {
@@ -709,7 +748,11 @@ final class TypingEngine {
             return
         }
         let event = TypingWordCompletedEvent(
-            word: word, boundary: boundary, contextBefore: before, documentIdentifier: document.documentIdentifier
+            word: word,
+            boundary: boundary,
+            contextBefore: before,
+            documentIdentifier: document.documentIdentifier,
+            touches: touchesForWord(word)
         )
         guard let plan = completionHandler.wordCompleted(event),
               plan.isApplicable(toContextBefore: document.contextBefore)
@@ -823,7 +866,11 @@ final class TypingEngine {
                 if !suggestions.isEmpty,
                    isCorrecting,
                    partial == TypingWordExtractor.withoutLeadingJoiners(typedWord),
-                   let predicted = completionHandler?.previewCorrection(forPartial: partial, contextBefore: host.before) {
+                   let predicted = completionHandler?.previewCorrection(
+                       forPartial: partial,
+                       contextBefore: host.before,
+                       touches: touchesForWord(partial)
+                   ) {
                     let merged = Self.applyingAutoAccept(predicted, to: suggestions, partial: partial)
                     suggestions = merged.suggestions
                     autoAcceptID = merged.autoAcceptID
