@@ -35,6 +35,12 @@ final class KeyboardViewController: UIInputViewController {
         [.bottom, .left, .right]
     }
 
+    /// Disable iOS 3-finger undo/redo/copy/paste gestures over the keyboard so rapid multi-finger typing is never
+    /// hijacked or cancelled by system editing overlays.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        .none
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         MuesliHaptics.attach(to: view)
@@ -239,6 +245,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        touchPlaneView.enableMultiTouchAcrossAncestors()
         refreshSystemGlobeNeed()
     }
 

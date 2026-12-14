@@ -383,4 +383,236 @@ final class KeyboardTypingModelTests: XCTestCase {
         active = false
         XCTAssertNil(plane.hitTest(CGPoint(x: 200, y: plane.bounds.height - 20), with: nil))
     }
+
+    // MARK: Multi-Touch Plane & Key Bashing
+
+    private final class SyntheticTouch: UITouch {
+        var syntheticPoint: CGPoint
+        var syntheticTimestamp: TimeInterval
+        var syntheticPhase: UITouch.Phase
+        weak var syntheticView: UIView?
+
+        init(point: CGPoint, timestamp: TimeInterval, phase: UITouch.Phase = .began, view: UIView? = nil) {
+            self.syntheticPoint = point
+            self.syntheticTimestamp = timestamp
+            self.syntheticPhase = phase
+            self.syntheticView = view
+            super.init()
+        }
+
+        override func location(in view: UIView?) -> CGPoint { syntheticPoint }
+        override var timestamp: TimeInterval { syntheticTimestamp }
+        override var phase: UITouch.Phase { syntheticPhase }
+        override var view: UIView? { syntheticView }
+    }
+
+    private final class SyntheticEvent: UIEvent {
+        var syntheticTouches: Set<UITouch>
+        init(touches: Set<UITouch>) {
+            self.syntheticTouches = touches
+            super.init()
+        }
+        override var allTouches: Set<UITouch>? { syntheticTouches }
+    }
+
+    private func makeTouchPlaneHarness() -> (
+        plane: KeyboardTouchPlaneView,
+        recognizer: KeyboardTouchGestureRecognizer,
+        rows: [[TypingKey]],
+        actions: () -> [TypingKeyAction]
+    ) {
+        let rowHeight = CGFloat(TypingMetrics.keyHeight + TypingMetrics.rowSpacing)
+        let plane = KeyboardTouchPlaneView(frame: CGRect(x: 0, y: 0, width: 393, height: 4 * rowHeight))
+        var shift: TypingShiftState = .off
+        var page: TypingPage = .letters
+        var recorded: [TypingKeyAction] = []
+        let buildRows: @MainActor () -> [[TypingKey]] = {
+            TypingLayout.rows(
+                page: page,
+                uppercase: shift != .off,
+                traits: TypingTraits(),
+                showsGlobe: true
+            )
+        }
+        plane.isActiveProvider = { true }
+        plane.rowsProvider = buildRows
+        plane.isSwipeEnabledProvider = { page == .letters }
+        plane.onAction = { action, _ in
+            recorded.append(action)
+            switch action {
+            case .shift:
+                shift = (shift == .off) ? .once : .off
+            case .switchPage(let next):
+                page = next
+            case .character:
+                if shift == .once { shift = .off }
+            case .space:
+                if page != .letters { page = .letters }
+            default:
+                break
+            }
+        }
+        let recognizer = plane.gestureRecognizers!.compactMap { $0 as? KeyboardTouchGestureRecognizer }.first!
+        return (plane, recognizer, buildRows(), { recorded })
+    }
+
+    private func keyCenter(for action: TypingKeyAction, in plane: KeyboardTouchPlaneView, rows: [[TypingKey]]) -> CGPoint {
+        for (rowIndex, row) in rows.enumerated() {
+            for (index, key) in row.enumerated() where key.action == action {
+                let rect = TypingKeyPlaneGeometry.cellRect(row: rowIndex, index: index, in: plane.bounds.size, rows: rows)
+                return CGPoint(x: rect.midX, y: rect.midY)
+            }
+        }
+        XCTFail("Key \(action) not found")
+        return .zero
+    }
+
+    /// Regression test for the Build 44 `pruneStaleTouches()` bug: when finger 1 lifts (`phase == .ended`) and
+    /// finger 2 lands (`phase == .began`) in the same UIKit `UIEvent`, `touchesBegan` runs BEFORE `touchesEnded`
+    /// and MUST NOT drop finger 1's keystroke.
+    func testSameFrameLiftAndLandDoesNotDropLiftingKey() {
+        let (plane, recognizer, rows, actions) = makeTouchPlaneHarness()
+        let fPoint = keyCenter(for: .character("f"), in: plane, rows: rows)
+        let jPoint = keyCenter(for: .character("j"), in: plane, rows: rows)
+
+        let t1 = SyntheticTouch(point: fPoint, timestamp: 1.000, phase: .began, view: plane)
+        recognizer.touchesBegan([t1], with: SyntheticEvent(touches: [t1]))
+        XCTAssertEqual(recognizer.state, .began)
+
+        // Same UIEvent: t1 is ALREADY .ended while t2 is .began; UIKit dispatches touchesBegan first.
+        t1.syntheticPhase = .ended
+        t1.syntheticTimestamp = 1.040
+        let t2 = SyntheticTouch(point: jPoint, timestamp: 1.040, phase: .began, view: plane)
+        let sharedEvent = SyntheticEvent(touches: [t1, t2])
+        recognizer.touchesBegan([t2], with: sharedEvent)
+        XCTAssertEqual(recognizer.state, .changed)
+        recognizer.touchesEnded([t1], with: sharedEvent)
+        XCTAssertTrue(plane.hasActiveTouches, "t2 is still down")
+        XCTAssertEqual(recognizer.state, .changed, "recognizer must not end while t2 is still active")
+
+        t2.syntheticPhase = .ended
+        t2.syntheticTimestamp = 1.080
+        recognizer.touchesEnded([t2], with: SyntheticEvent(touches: [t2]))
+        XCTAssertFalse(plane.hasActiveTouches)
+        XCTAssertEqual(recognizer.state, .ended)
+
+        XCTAssertEqual(actions(), [.character("f"), .character("j")])
+    }
+
+    /// Simulates rapid 2-, 3-, and 4-finger key bashing with overlapping holds, simultaneous touch-downs,
+    /// same-frame lift+land pairs, and interleaved spaces: every single keystroke must land in exact order.
+    func testRapidMultiFingerKeyBashingDropsZeroKeys() {
+        let (plane, recognizer, rows, actions) = makeTouchPlaneHarness()
+        let sequence: [TypingKeyAction] = [
+            .character("a"), .character("l"), .character("s"), .character("k"), .space,
+            .character("d"), .character("j"), .character("f"), .character("h"), .space,
+            .character("q"), .character("p"), .character("w"), .character("o"), .space,
+            .character("e"), .character("i"), .character("r"), .character("u"), .space,
+            .character("t"), .character("y"), .character("g"), .character("v"), .space,
+            .character("c"), .character("m"), .character("x"), .character("n"), .space,
+            .character("z"), .character("b"), .character("a"), .character("s"), .character("d"),
+            .character("f"), .character("j"), .character("k"), .character("l"), .space,
+        ]
+
+        var live: [SyntheticTouch] = []
+        var time: TimeInterval = 10.0
+
+        // 1. 4-finger rolling bash (up to 3 fingers held down simultaneously while a 4th lands and oldest lifts).
+        for (idx, action) in sequence.enumerated() {
+            time += 0.018
+            let pt = keyCenter(for: action, in: plane, rows: rows)
+            let incoming = SyntheticTouch(point: pt, timestamp: time, phase: .began, view: plane)
+
+            // Every 3rd key, lift the oldest finger in the exact same UIEvent as the new touch-down.
+            var liftedInSameFrame: SyntheticTouch?
+            if idx % 3 == 2, !live.isEmpty {
+                let oldest = live.removeFirst()
+                oldest.syntheticPhase = .ended
+                oldest.syntheticTimestamp = time
+                liftedInSameFrame = oldest
+            }
+
+            live.append(incoming)
+            let eventTouches: Set<UITouch> = Set(live + (liftedInSameFrame.map { [$0] } ?? []))
+            let event = SyntheticEvent(touches: eventTouches)
+
+            recognizer.touchesBegan([incoming], with: event)
+            if let lifted = liftedInSameFrame {
+                recognizer.touchesEnded([lifted], with: event)
+            }
+
+            // Cap concurrent resting fingers at 4 by lifting oldest between presses.
+            if live.count >= 4 {
+                time += 0.008
+                let oldest = live.removeFirst()
+                oldest.syntheticPhase = .ended
+                oldest.syntheticTimestamp = time
+                recognizer.touchesEnded([oldest], with: SyntheticEvent(touches: Set(live + [oldest])))
+            }
+        }
+
+        // Lift all remaining fingers in scrambled reverse order.
+        for remaining in live.reversed() {
+            time += 0.012
+            remaining.syntheticPhase = .ended
+            remaining.syntheticTimestamp = time
+            live.removeAll { $0 === remaining }
+            recognizer.touchesEnded([remaining], with: SyntheticEvent(touches: Set(live + [remaining])))
+        }
+
+        XCTAssertFalse(plane.hasActiveTouches)
+        XCTAssertEqual(actions(), sequence)
+    }
+
+    func testSimultaneousShiftAndLetterChordDoesNotEmitPhantomKeyOnDrift() {
+        let (plane, recognizer, rows, actions) = makeTouchPlaneHarness()
+        let shiftPoint = keyCenter(for: .shift, in: plane, rows: rows)
+        let aPoint = keyCenter(for: .character("a"), in: plane, rows: rows)
+        let zPoint = keyCenter(for: .character("z"), in: plane, rows: rows)
+
+        let shiftTouch = SyntheticTouch(point: shiftPoint, timestamp: 2.000, phase: .began, view: plane)
+        recognizer.touchesBegan([shiftTouch], with: SyntheticEvent(touches: [shiftTouch]))
+
+        let aTouch = SyntheticTouch(point: aPoint, timestamp: 2.025, phase: .began, view: plane)
+        recognizer.touchesBegan([aTouch], with: SyntheticEvent(touches: [shiftTouch, aTouch]))
+
+        // Thumb holding Shift drifts slightly onto Z while chording A.
+        shiftTouch.syntheticPoint = zPoint
+        shiftTouch.syntheticPhase = .moved
+        shiftTouch.syntheticTimestamp = 2.040
+        recognizer.touchesMoved([shiftTouch], with: SyntheticEvent(touches: [shiftTouch, aTouch]))
+
+        aTouch.syntheticPhase = .ended
+        aTouch.syntheticTimestamp = 2.055
+        recognizer.touchesEnded([aTouch], with: SyntheticEvent(touches: [shiftTouch, aTouch]))
+
+        shiftTouch.syntheticPhase = .ended
+        shiftTouch.syntheticTimestamp = 2.075
+        recognizer.touchesEnded([shiftTouch], with: SyntheticEvent(touches: [shiftTouch]))
+
+        XCTAssertEqual(actions(), [.shift, .character("A")])
+    }
+
+    func testTouchPlaneConfiguresMultiTouchAncestorsAndRecognizer() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.isMultipleTouchEnabled = false
+        let container = UIView(frame: window.bounds)
+        container.isMultipleTouchEnabled = false
+        container.isExclusiveTouch = true
+        window.addSubview(container)
+
+        let (plane, recognizer, _, _) = makeTouchPlaneHarness()
+        container.addSubview(plane)
+
+        XCTAssertTrue(plane.isMultipleTouchEnabled)
+        XCTAssertFalse(plane.isExclusiveTouch)
+        XCTAssertEqual(plane.editingInteractionConfiguration, .none)
+        XCTAssertTrue(container.isMultipleTouchEnabled)
+        XCTAssertFalse(container.isExclusiveTouch)
+        XCTAssertTrue(window.isMultipleTouchEnabled)
+        XCTAssertFalse(window.isExclusiveTouch)
+        XCTAssertFalse(recognizer.delaysTouchesBegan)
+        XCTAssertFalse(recognizer.delaysTouchesEnded)
+        XCTAssertFalse(recognizer.cancelsTouchesInView)
+    }
 }

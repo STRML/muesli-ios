@@ -1,4 +1,5 @@
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 /// Transparent UIKit multi-touch surface hosted directly on `KeyboardViewController.view` as a sibling above
 /// `UIHostingController.view` (zero SwiftUI `_UIHostingView` gesture-graph interception or `PlatformViewHost`
@@ -67,6 +68,15 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     private var backspaceDelayWorkItem: DispatchWorkItem?
     private var backspaceRepeatTimer: Timer?
     private let swipeTrailView = SwipeTrailView()
+    private lazy var touchRecognizer: KeyboardTouchGestureRecognizer = {
+        let recognizer = KeyboardTouchGestureRecognizer(owner: self)
+        recognizer.cancelsTouchesInView = false
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        recognizer.requiresExclusiveTouchType = false
+        recognizer.delegate = self
+        return recognizer
+    }()
 
     /// Generous slop on Return/Backspace/Space so fast roll-offs never cancel locked keys.
     private static let lockedSlop: CGFloat = 84
@@ -94,6 +104,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
         addSubview(swipeTrailView)
+        addGestureRecognizer(touchRecognizer)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -103,24 +114,51 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         swipeTrailView.frame = bounds
     }
 
+    /// Disable iOS 3-finger undo/redo/copy/paste gestures over the keyboard so rapid multi-finger typing never
+    /// triggers system editing overlays or touch cancellations.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        .none
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        enableMultiTouchAcrossAncestors()
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil else { return }
-        // SwiftUI's PlatformViewHost / _UIHostingView and UIInputView default to `isMultipleTouchEnabled = false`,
-        // which causes UIKit to silently drop overlapping second-thumb presses during fast typing.
+        enableMultiTouchAcrossAncestors()
+    }
+
+    func enableMultiTouchAcrossAncestors() {
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        // Walk the full ancestor chain INCLUDING the hosting UIWindow (`_UIHostedWindow`), because UIInputView
+        // and extension container views default to `isMultipleTouchEnabled = false`.
         var ancestor = superview
-        while let current = ancestor, !(current is UIWindow) {
+        while let current = ancestor {
             current.isMultipleTouchEnabled = true
             current.isExclusiveTouch = false
             ancestor = current.superview
         }
+        if let window {
+            window.isMultipleTouchEnabled = true
+            window.isExclusiveTouch = false
+        }
     }
 
-    /// Prevent SwiftUI's `_UIHostingView` or system scroll/sheet gesture recognizers from stealing or cancelling
-    /// rapid keystrokes that hit this touch plane.
+    /// Block competing non-keyboard gesture recognizers on ancestor views while letting our dedicated
+    /// `KeyboardTouchGestureRecognizer` begin immediately.
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        gestureRecognizer.view === self
+        gestureRecognizer === touchRecognizer
     }
+
+    // Consume responder-chain touch callbacks locally so touches already handled by
+    // `KeyboardTouchGestureRecognizer` never bubble up to `UIInputView` or `UIWindow`.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 
     private func currentRows() -> [[TypingKey]] {
         rowsProvider?() ?? rows
@@ -150,10 +188,12 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    // MARK: Multi-Touch Handling
+    // MARK: Multi-Touch Handling (driven by `KeyboardTouchGestureRecognizer` in Phase 1 before view delays)
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        pruneStaleTouches()
+    var hasActiveTouches: Bool { !activeTouches.isEmpty }
+
+    func handleTouchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        pruneOrphanedTouches(using: event)
         // Process simultaneous touches in exact chronological arrival order.
         let orderedTouches = touches.count > 1 ? touches.sorted { $0.timestamp < $1.timestamp } : Array(touches)
         for touch in orderedTouches {
@@ -167,17 +207,25 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             guard let hit = resolvedHit(at: point, applyLiveSpatialModel: true) else { continue }
             guard isHandledAction(hit.key.action) else { continue }
 
-            // If another thumb is currently holding `123` / `#+=` in spring mode and this thumb lands on a
-            // character key, remember it so releasing `123` snaps straight back to letters.
+            // If another thumb is currently holding `123` / `#+=` / `Shift` in spring mode and this thumb lands
+            // on a character key, mark chording so releasing the modifier snaps cleanly without a phantom key.
             if case .character = hit.key.action {
-                markChordedCharacterOnActivePageSprings(excluding: id)
+                markChordedCharacterOnActiveModifiers(excluding: id)
             }
 
-            MuesliHaptics.play(feedback(for: hit.key.action), at: point, playAudioClick: true)
+            let hapticPoint = superview.map { convert(point, to: $0) } ?? point
+            MuesliHaptics.play(feedback(for: hit.key.action), at: hapticPoint, playAudioClick: true)
 
             let immediate = firesOnTouchDown(hit.key.action)
             let slideMode = slideModifierMode(for: hit.key.action)
             let locked = slideMode == .none && isLockedKey(hit.key.action)
+
+            // Guard against recycled UITouch pointer reuse leaking an older overlay view.
+            if let existing = activeTouches.removeValue(forKey: id) {
+                if backspaceRepeatOwner == id { stopBackspaceRepeat() }
+                existing.highlightView.removeFromSuperview()
+                existing.calloutView?.removeFromSuperview()
+            }
 
             let highlight = makePressedKeycapView(frame: hit.faceRect, for: hit.key)
             addSubview(highlight)
@@ -218,14 +266,14 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             )
 
             if hit.key.action == .backspace {
-                startBackspaceRepeat(owner: id, at: point)
+                startBackspaceRepeat(owner: id, at: hapticPoint)
             } else if immediate {
                 onAction?(hit.key.action, nil)
             }
         }
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    func handleTouchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
             guard var active = activeTouches[id] else { continue }
@@ -345,7 +393,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+    func handleTouchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         let orderedTouches = touches.count > 1
             ? touches.sorted { (activeTouches[ObjectIdentifier($0)]?.beganAt ?? $0.timestamp) < (activeTouches[ObjectIdentifier($1)]?.beganAt ?? $1.timestamp) }
             : Array(touches)
@@ -355,15 +403,18 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
             if active.slideModifier != .none {
                 dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: !active.isCancelled)
-                if let slid = active.slidCharacterHit, !active.isCancelled {
+                if active.sawChordedCharacter {
+                    if case .pageSpring(let returnPage) = active.slideModifier {
+                        onAction?(.switchPage(returnPage), nil)
+                    }
+                } else if let slid = active.slidCharacterHit, !active.isCancelled {
                     let center = CGPoint(x: slid.faceRect.midX, y: slid.faceRect.midY)
-                    MuesliHaptics.play(.tap, at: center, playAudioClick: true)
+                    let hapticPoint = superview.map { convert(center, to: $0) } ?? center
+                    MuesliHaptics.play(.tap, at: hapticPoint, playAudioClick: true)
                     onAction?(slid.key.action, nil)
                     if case .pageSpring(let returnPage) = active.slideModifier {
                         onAction?(.switchPage(returnPage), nil)
                     }
-                } else if case .pageSpring(let returnPage) = active.slideModifier, active.sawChordedCharacter {
-                    onAction?(.switchPage(returnPage), nil)
                 }
                 continue
             }
@@ -383,7 +434,9 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 }
                 continue
             }
-            dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: !active.isCancelled)
+            // Already-committed rollover keys have hidden overlays: remove immediately without extra CA animations.
+            let shouldAnimate = !active.isCancelled && !active.hasCommitted
+            dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: shouldAnimate)
             if !active.hasCommitted, !active.isCancelled {
                 let commitPoint = active.hasSlidToNewKey ? active.lastPoint : active.initialPoint
                 let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: commitPoint)
@@ -392,7 +445,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+    func handleTouchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         let orderedTouches = touches.count > 1
             ? touches.sorted { (activeTouches[ObjectIdentifier($0)]?.beganAt ?? $0.timestamp) < (activeTouches[ObjectIdentifier($1)]?.beganAt ?? $1.timestamp) }
             : Array(touches)
@@ -402,18 +455,25 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
             if active.slideModifier != .none {
                 dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: false)
-                if case .pageSpring(let returnPage) = active.slideModifier, active.sawChordedCharacter {
-                    onAction?(.switchPage(returnPage), nil)
+                if active.sawChordedCharacter {
+                    if case .pageSpring(let returnPage) = active.slideModifier {
+                        onAction?(.switchPage(returnPage), nil)
+                    }
+                } else if let slid = active.slidCharacterHit, !active.isCancelled {
+                    onAction?(slid.key.action, nil)
+                    if case .pageSpring(let returnPage) = active.slideModifier {
+                        onAction?(.switchPage(returnPage), nil)
+                    }
                 }
                 continue
             }
             if active.isSwiping { swipeTrailView.clear() }
             dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: false)
-            // If iOS interrupts a clean, short tap before touchesEnded, commit it instead of silently eating it.
+            // If iOS interrupts a clean tap before touchesEnded, commit it instead of silently eating it.
             let duration = touch.timestamp - active.beganAt
             let netDisp = hypot(active.lastPoint.x - active.initialPoint.x, active.lastPoint.y - active.initialPoint.y)
             if !active.hasCommitted, !active.isCancelled, !active.isSwiping,
-               isRolloverEligible(active.key.action), duration < 0.35, netDisp < 48 {
+               isRolloverEligible(active.key.action), duration < 0.50, netDisp < 56 {
                 let commitPoint = active.hasSlidToNewKey ? active.lastPoint : active.initialPoint
                 let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: commitPoint)
                 onAction?(active.key.action, touchCoord)
@@ -443,9 +503,9 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    private func markChordedCharacterOnActivePageSprings(excluding incomingID: ObjectIdentifier) {
+    private func markChordedCharacterOnActiveModifiers(excluding incomingID: ObjectIdentifier) {
         for (id, var active) in activeTouches where id != incomingID {
-            if case .pageSpring = active.slideModifier {
+            if active.slideModifier != .none {
                 active.sawChordedCharacter = true
                 activeTouches[id] = active
             }
@@ -522,22 +582,34 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    private func pruneStaleTouches() {
-        var staleIDs: [ObjectIdentifier] = []
+    /// Cleans up ONLY genuinely orphaned touches that UIKit is no longer tracking in `event?.allTouches`.
+    /// Never removes a touch whose phase is `.ended`/`.cancelled` while it is still inside `event?.allTouches`,
+    /// because UIKit delivers `touchesBegan` BEFORE `touchesEnded` in the same multi-touch `UIEvent` scan.
+    /// Any truly orphaned uncommitted rollover key is committed chronologically before cleanup.
+    private func pruneOrphanedTouches(using event: UIEvent?) {
+        let liveTouches = event?.allTouches
+        var orphaned: [(ObjectIdentifier, ActiveTouch)] = []
         for (id, active) in activeTouches {
             guard let touch = active.touch else {
-                staleIDs.append(id)
+                orphaned.append((id, active))
                 continue
             }
-            if touch.phase == .ended || touch.phase == .cancelled {
-                staleIDs.append(id)
+            if let liveTouches, !liveTouches.contains(touch) {
+                orphaned.append((id, active))
             }
         }
-        for id in staleIDs {
-            if let removed = activeTouches.removeValue(forKey: id) {
-                if backspaceRepeatOwner == id { stopBackspaceRepeat() }
-                removed.highlightView.removeFromSuperview()
-                removed.calloutView?.removeFromSuperview()
+        guard !orphaned.isEmpty else { return }
+        orphaned.sort { $0.1.beganAt < $1.1.beganAt }
+        for (id, _) in orphaned {
+            guard let removed = activeTouches.removeValue(forKey: id) else { continue }
+            if backspaceRepeatOwner == id { stopBackspaceRepeat() }
+            removed.highlightView.removeFromSuperview()
+            removed.calloutView?.removeFromSuperview()
+            if !removed.hasCommitted, !removed.isCancelled, !removed.isSwiping,
+               removed.slideModifier == .none, isRolloverEligible(removed.key.action) {
+                let commitPoint = removed.hasSlidToNewKey ? removed.lastPoint : removed.initialPoint
+                let touchCoord = normalizedLetterTouchPoint(for: removed.key.action, at: commitPoint)
+                onAction?(removed.key.action, touchCoord)
             }
         }
     }
@@ -644,6 +716,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             active.calloutView?.removeFromSuperview()
         }
         activeTouches.removeAll()
+        touchRecognizer.finishIfActive()
     }
 
     // MARK: Key Classification & Visuals
@@ -900,6 +973,7 @@ private final class KeyCalloutView: UIView {
         frame = CGRect(x: x, y: y, width: popupWidth, height: popupHeight)
         gradientLayer.frame = bounds
         labelView.frame = bounds.insetBy(dx: 4, dy: 2)
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 11).cgPath
         CATransaction.commit()
     }
 }
@@ -987,5 +1061,114 @@ private final class SwipeTrailView: UIView {
         alpha = 0
         haloLayer.path = nil
         coreLayer.path = nil
+    }
+}
+
+extension KeyboardTouchPlaneView: UIGestureRecognizerDelegate {
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        // Coexist with iOS system edge-gate recognizers so they never fail or cancel us, while blocking
+        // competing pan/swipe/long-press/3-finger recognizers once we enter `.began` on touch-down.
+        let otherName = String(describing: type(of: otherGestureRecognizer))
+        return otherName.contains("SystemGesture") || otherName.contains("Gate")
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+}
+
+/// Phase-1 multi-touch gesture recognizer attached directly to `KeyboardTouchPlaneView`.
+///
+/// Receiving touches through a `UIGestureRecognizer` subclass rather than raw `UIView.touchesBegan` lets the
+/// keyboard process every finger immediately in UIKit's gesture phase, bypassing `delaysTouchesBegan` from
+/// system edge gates (`_UISystemGestureGateGestureRecognizer`) and preventing ancestor recognizers from
+/// cancelling rapid multi-finger keystrokes.
+@MainActor
+final class KeyboardTouchGestureRecognizer: UIGestureRecognizer {
+    private weak var owner: KeyboardTouchPlaneView?
+
+    init(owner: KeyboardTouchPlaneView) {
+        self.owner = owner
+        super.init(target: nil, action: nil)
+    }
+
+    func finishIfActive() {
+        if state == .began || state == .changed {
+            state = .cancelled
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard let owner else {
+            if state == .possible { state = .failed }
+            return
+        }
+        owner.handleTouchesBegan(touches, with: event)
+        if owner.hasActiveTouches {
+            state = (state == .possible) ? .began : .changed
+        } else if state == .possible {
+            state = .failed
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let owner else { return }
+        owner.handleTouchesMoved(touches, with: event)
+        if state == .began || state == .changed {
+            state = .changed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let owner else {
+            if state == .began || state == .changed { state = .ended }
+            return
+        }
+        owner.handleTouchesEnded(touches, with: event)
+        let hasOtherLiveTouchesOnPlane = event.allTouches?.contains {
+            $0.view === view && !touches.contains($0) && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
+        } ?? false
+        if owner.hasActiveTouches || hasOtherLiveTouchesOnPlane {
+            if state == .began || state == .changed { state = .changed }
+        } else if state == .began || state == .changed {
+            state = .ended
+        } else if state == .possible {
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        guard let owner else {
+            if state == .began || state == .changed { state = .cancelled }
+            return
+        }
+        owner.handleTouchesCancelled(touches, with: event)
+        let hasOtherLiveTouchesOnPlane = event.allTouches?.contains {
+            $0.view === view && !touches.contains($0) && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
+        } ?? false
+        if owner.hasActiveTouches || hasOtherLiveTouchesOnPlane {
+            if state == .began || state == .changed { state = .changed }
+        } else if state == .began || state == .changed {
+            state = .cancelled
+        } else if state == .possible {
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        if let owner, owner.hasActiveTouches {
+            owner.resetAllTouches()
+        }
     }
 }
