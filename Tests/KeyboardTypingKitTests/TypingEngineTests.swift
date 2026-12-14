@@ -709,4 +709,45 @@ final class TypingEngineTests: XCTestCase {
         engine.tapSpace()
         XCTAssertEqual(engine.state.page, .numbers)
     }
+
+    // MARK: Swipe typing insertion, auto-spacing, undo, and alternatives
+
+    func testSwipeInsertsWordWithAutoCapitalizationAndAutoLeadingSpace() {
+        engine.documentDidChange()
+        XCTAssertEqual(engine.state.shift, .once)
+        engine.insertSwipedWord(["hello", "help", "halo"])
+        XCTAssertEqual(document.before, "Hello")
+        XCTAssertEqual(engine.state.shift, .off)
+        XCTAssertEqual(engine.state.suggestions.map(\.text), ["Hello", "Help", "Halo"])
+
+        // Second swipe auto-prepends a leading space.
+        engine.insertSwipedWord(["world", "word", "work"])
+        XCTAssertEqual(document.before, "Hello world")
+        XCTAssertEqual(engine.state.suggestions.map(\.text), ["world", "word", "work"])
+    }
+
+    func testBackspaceRightAfterSwipeDeletesEntireSwipedWordAndLeadingSpace() {
+        document.before = "Hello"
+        engine.documentDidChange()
+        engine.insertSwipedWord(["world", "word"])
+        XCTAssertEqual(document.before, "Hello world")
+
+        engine.tapBackspace()
+        XCTAssertEqual(document.before, "Hello")
+    }
+
+    func testTappingSwipeAlternativeSwapsWordInPlaceKeepingLeadingSpace() throws {
+        document.before = "Hello"
+        engine.documentDidChange()
+        engine.insertSwipedWord(["home", "gone", "hope"])
+        XCTAssertEqual(document.before, "Hello home")
+
+        let alt = try XCTUnwrap(engine.state.suggestions.first(where: { $0.text == "gone" }))
+        XCTAssertTrue(engine.accept(alt))
+        XCTAssertEqual(document.before, "Hello gone")
+
+        // Backspace still deletes the whole swiped word after swapping to an alternative.
+        engine.tapBackspace()
+        XCTAssertEqual(document.before, "Hello")
+    }
 }

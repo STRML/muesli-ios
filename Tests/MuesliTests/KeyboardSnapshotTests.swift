@@ -305,13 +305,17 @@ final class KeyboardSnapshotTests: XCTestCase {
         }
     }
 
-    /// The surface reaches `surfaceOverscan` above the envelope, so a host region a few points taller than the
-    /// keyboard does not show iOS's backdrop as a second gray band, and no further: a full-screen transient region
-    /// stays transparent.
+    /// On iOS 26+, the keyboard lets the system's rounded Liquid Glass sheet paint edge-to-edge without an opaque
+    /// inner box; on earlier OS releases, the surface paints `surfaceOverscan` above the envelope and no further.
     func testTheSurfacePaintsAFewPointsAboveTheEnvelopeAndNoFurther() throws {
-        // 16 pt is the band measured on a phone on the Type page.
-        XCTAssertGreaterThan(try topRowAlpha(regionExtra: 16), 0.9)
-        XCTAssertLessThan(try topRowAlpha(regionExtra: 200), 0.1)
+        if #available(iOS 26.0, *) {
+            XCTAssertLessThan(try topRowAlpha(regionExtra: 16), 0.1)
+            XCTAssertLessThan(try topRowAlpha(regionExtra: 200), 0.1)
+        } else {
+            // 16 pt is the band measured on a phone on the Type page.
+            XCTAssertGreaterThan(try topRowAlpha(regionExtra: 16), 0.9)
+            XCTAssertLessThan(try topRowAlpha(regionExtra: 200), 0.1)
+        }
     }
 
     /// The alpha of the topmost row of the keyboard drawn in a transparent host region `regionExtra` points taller

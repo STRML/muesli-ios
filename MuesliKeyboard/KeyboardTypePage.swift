@@ -4,8 +4,8 @@ import SwiftUI
 /// runs and Quill at its ends) and four rows of keys. Holding the Record key for three seconds opens the Dictate
 /// page. Everything it shows about dictation is read from the controller.
 struct KeyboardTypePage: View {
-    /// The keys' tap areas run to the screen edge; their painted faces are inset by `KeyboardTypeKey.faceInset`.
-    static let sideBleed: CGFloat = 5
+    /// Small horizontal inset for the top strip icons so they align with the outer keycap faces.
+    static let sideBleed: CGFloat = 2
 
     @Bindable var controller: KeyboardController
 
@@ -209,16 +209,25 @@ private struct KeyboardKeyGridSection: View {
         let rowHeight = CGFloat(TypingMetrics.keyHeight + TypingMetrics.rowSpacing)
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                TypingKeyRow(keys: row) { key in
-                    KeyboardTypeKey(key: key, grid: grid, controller: controller)
+                TypingKeyRow(keys: row) { key, isLeading, isTrailing in
+                    KeyboardTypeKey(
+                        key: key,
+                        isLeadingEdge: isLeading,
+                        isTrailingEdge: isTrailing,
+                        grid: grid,
+                        controller: controller
+                    )
                 }
                 .frame(height: rowHeight)
             }
         }
         .overlay {
-            KeyboardTouchPlaneOverlay(rows: rows) { action in
-                typing.perform(action)
-            }
+            KeyboardTouchPlaneOverlay(
+                rows: rows,
+                isSwipeEnabled: grid.page == .letters,
+                onAction: { action in typing.perform(action) },
+                onSwipe: { points in typing.performSwipe(points) }
+            )
             .accessibilityHidden(true)
         }
         // Each row is a full row plus a gap tall so no tap lands between keys; the first and last overhang the
@@ -405,21 +414,23 @@ private struct TypingKeyWeight: LayoutValueKey {
 
 private struct TypingKeyRow<Content: View>: View {
     let keys: [TypingKey]
-    @ViewBuilder let content: (TypingKey) -> Content
+    @ViewBuilder let content: (TypingKey, Bool, Bool) -> Content
 
     var body: some View {
+        let lastIndex = keys.count - 1
         TypingKeyRowLayout {
-            ForEach(keys) { key in
-                content(key).layoutValue(key: TypingKeyWeight.self, value: key.weight)
+            ForEach(Array(keys.enumerated()), id: \.element.id) { index, key in
+                content(key, index == 0, index == lastIndex)
+                    .layoutValue(key: TypingKeyWeight.self, value: key.weight)
             }
         }
     }
 }
 
 private enum TypingKeyPalette {
-    static let letterFill = Color.adaptive(dark: 0x3A3F4A, light: 0xFFFFFF)
-    static let specialFill = Color.adaptive(dark: 0x23272F, light: 0xD3DAE6)
-    static let faceShadow = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.45, light: .black, lightAlpha: 0.22)
+    static let letterFill = Color.adaptive(dark: 0x454A54, light: 0xFFFFFF)
+    static let specialFill = Color.adaptive(dark: 0x2C3039, light: 0xD3DAE6)
+    static let faceShadow = Color.adaptiveAlpha(dark: .black, darkAlpha: 0.42, light: .black, lightAlpha: 0.22)
 }
 
 /// The Record key: the primary action on a tap, and on a three-second hold the way back to the Dictate page. The
@@ -472,9 +483,11 @@ private struct TypingRecordKeyControl<Label: View>: View {
 }
 
 private struct KeyboardTypeKey: View {
-    static let faceInset: CGFloat = 3
+    static let faceInset: CGFloat = 2.5
 
     let key: TypingKey
+    let isLeadingEdge: Bool
+    let isTrailingEdge: Bool
     let grid: TypingKeyGridState
     let controller: KeyboardController
 
@@ -552,14 +565,16 @@ private struct KeyboardTypeKey: View {
             .accessibilityAction { action() }
     }
 
-    /// The painted key, inset inside its tap area.
+    /// The painted key, flush to the outer horizontal edge on leading/trailing keys so the keyboard fills
+    /// its container edge-to-edge while preserving inter-key gutters.
     private func face(_ content: some View, fill: Color) -> some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         return content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(shape.fill(fill))
             .shadow(color: TypingKeyPalette.faceShadow, radius: 0, x: 0, y: 1)
-            .padding(.horizontal, Self.faceInset)
+            .padding(.leading, isLeadingEdge ? 0 : Self.faceInset)
+            .padding(.trailing, isTrailingEdge ? 0 : Self.faceInset)
             .padding(.vertical, CGFloat(TypingMetrics.rowSpacing) / 2)
             .contentShape(Rectangle())
     }

@@ -36,17 +36,23 @@ struct KeyboardRootView: View {
             }
         }
         .background(alignment: .bottom) {
-            // The surface reaches a little above the envelope, so a host region a few points taller than the
-            // keyboard shows Muesli's color at its top edge and not iOS's own backdrop as a second gray band.
-            LinearGradient(
-                colors: [
-                    MuesliTheme.backgroundRaised.opacity(0.98),
-                    MuesliTheme.backgroundDeep.opacity(0.99)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: Self.preferredHeight + Self.surfaceOverscan)
+            if #available(iOS 26.0, *) {
+                // iOS 26+ hosts custom keyboards inside a rounded Liquid Glass sheet; painting an opaque
+                // dark rectangle inside it creates a visible smaller box inset from the glass edges/chin.
+                Color.clear
+            } else {
+                // Pre-iOS 26: the surface reaches a little above the envelope, so a host region a few points
+                // taller than the keyboard shows Muesli's color at its top edge instead of a second gray band.
+                LinearGradient(
+                    colors: [
+                        MuesliTheme.backgroundRaised.opacity(0.98),
+                        MuesliTheme.backgroundDeep.opacity(0.99)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: Self.preferredHeight + Self.surfaceOverscan)
+            }
         }
         // iOS temporarily hosts third-party keyboards at full-screen and at
         // an intermediate height. Keep those extra host regions transparent;

@@ -92,6 +92,7 @@ final class KeyboardTypingModel {
     @ObservationIgnored private var hasRequestedLexicon = false
     @ObservationIgnored private let languageSource = TypingLanguageSource()
     @ObservationIgnored private let autocorrectSwitch = AutocorrectSwitch()
+    @ObservationIgnored private let swipeDecoder = TypingSwipeDecoder.shared
 
     init(learnedWords: TypingLearnedWordsStoring = TypingLearnedWordsDefaults()) {
         let languages = languageSource
@@ -173,6 +174,7 @@ final class KeyboardTypingModel {
     func setLexicon(_ entries: [TypingLexiconEntry]) {
         builder.setLexicon(entries)
         autocorrector.setLexicon(entries)
+        swipeDecoder.setCustomWords(entries.map(\.documentText))
         engine.documentDidChange()
     }
 
@@ -200,6 +202,13 @@ final class KeyboardTypingModel {
 
     func accept(_ suggestion: TypingSuggestion) {
         engine.accept(suggestion)
+    }
+
+    func performSwipe(_ points: [TypingSwipePoint]) {
+        let candidates = swipeDecoder.decode(points: points, limit: 3)
+        guard !candidates.isEmpty else { return }
+        MuesliHaptics.play(.suggestion)
+        engine.insertSwipedWord(candidates)
     }
 
     func setSuggestionsSuspended(_ suspended: Bool) {

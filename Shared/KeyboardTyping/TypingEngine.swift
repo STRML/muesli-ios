@@ -124,6 +124,9 @@ final class TypingEngine {
     /// The word the user finished by typing a space, punctuation or return, until the next keystroke or edit
     /// changes the context. The strip offers alternatives for it while the cursor is still right after it.
     private var completedWord: CompletedWord?
+    /// The word just inserted by a swipe gesture: one backspace deletes the whole swiped word (and any
+    /// auto-prepended space), and tapping an alternative in the strip swaps it in place.
+    private var swipedWord: SwipedWordState?
 
     private struct AutocapKey: Equatable {
         let mode: TypingAutocapitalization
@@ -137,10 +140,19 @@ final class TypingEngine {
         var text: String { word + boundary }
     }
 
+    private struct SwipedWordState: Equatable {
+        let insertedText: String
+        let leadingSpace: String
+        let word: String
+        let alternatives: [String]
+        let contextAfter: String
+    }
+
     private struct SuggestionSnapshot {
         enum Target {
             case partial(String)
             case completed(CompletedWord)
+            case swiped(SwipedWordState)
         }
 
         let target: Target
@@ -163,6 +175,7 @@ final class TypingEngine {
         let shift: TypingShiftState
         let pendingUndo: TypingReplacementUndo?
         let completedWord: CompletedWord?
+        let swipedWord: SwipedWordState?
         /// Only read while a finished word's alternatives are in play; a selection silences them.
         let hasSelection: Bool?
         let suggestionsSuspended: Bool
@@ -222,7 +235,10 @@ final class TypingEngine {
     /// While a dictation owns the strip, no suggestion is computed or tappable.
     func setSuggestionsSuspended(_ suspended: Bool) {
         suggestionsSuspended = suspended
-        if suspended { pendingUndo = nil }
+        if suspended {
+            pendingUndo = nil
+            swipedWord = nil
+        }
         refresh()
     }
 
@@ -231,6 +247,7 @@ final class TypingEngine {
     func noteExternalInsertion() {
         pendingUndo = nil
         completedWord = nil
+        swipedWord = nil
         resetTypedWord()
         clearDoubleSpacePeriod()
         refresh()
@@ -241,6 +258,7 @@ final class TypingEngine {
     func type(_ text: String) {
         pendingUndo = nil
         completedWord = nil
+        swipedWord = nil
         clearDoubleSpacePeriod()
         if let character = text.first, text.count == 1, TypingWordExtractor.endsWord(character) {
             rememberCompletedWord(boundary: text)
@@ -263,9 +281,11 @@ final class TypingEngine {
 
     func tapSpace() {
         let timestamp = now()
+        swipedWord = nil
         if shouldInsertDoubleSpacePeriod(at: timestamp) {
             pendingUndo = nil
             completedWord = nil
+            swipedWord = nil
             resetTypedWord()
             clearDoubleSpacePeriod()
             document.deleteBackward()
@@ -309,6 +329,7 @@ final class TypingEngine {
 
     func tapReturn() {
         pendingUndo = nil
+        swipedWord = nil
         clearDoubleSpacePeriod()
         rememberCompletedWord(boundary: "\n")
         completeWord(boundary: .returnKey)
@@ -326,8 +347,22 @@ final class TypingEngine {
             refresh()
             return
         }
+        if let swiped = swipedWord,
+           !hasSelection,
+           !state.traits.isSecure,
+           document.contextBefore?.hasSuffix(swiped.insertedText) == true,
+           (document.contextAfter ?? "") == swiped.contextAfter {
+            swipedWord = nil
+            pendingUndo = nil
+            completedWord = nil
+            resetTypedWord()
+            for _ in 0..<swiped.insertedText.count { document.deleteBackward() }
+            refresh()
+            return
+        }
         pendingUndo = nil
         completedWord = nil
+        swipedWord = nil
         if hasSelection {
             resetTypedWord()
         } else if !typedWord.isEmpty {
@@ -348,9 +383,48 @@ final class TypingEngine {
 
     func switchPage(_ page: TypingPage) {
         pendingUndo = nil
+        swipedWord = nil
         clearDoubleSpacePeriod()
         state.page = page
         lastAutocapKey = nil
+        refresh()
+    }
+
+    /// Inserts the top decoded swipe word with native auto-spacing, shift casing, one-tap whole-word
+    /// backspace undo, and strip alternatives.
+    func insertSwipedWord(_ rawCandidates: [String]) {
+        guard let first = rawCandidates.first, !first.isEmpty else { return }
+        pendingUndo = nil
+        completedWord = nil
+        swipedWord = nil
+        resetTypedWord()
+        clearDoubleSpacePeriod()
+
+        let cased = rawCandidates.map { applyActiveCasing(to: $0) }
+        let primary = cased[0]
+        let before = state.traits.isSecure ? nil : document.contextBefore
+        let after = state.traits.isSecure ? nil : document.contextAfter
+        let hasSelection = !(document.selectedText ?? "").isEmpty
+        let leadingSpace: String
+        if !state.traits.isSecure, !hasSelection, let last = before?.last, Self.needsLeadingSpaceBeforeSwipe(after: last) {
+            leadingSpace = " "
+        } else {
+            leadingSpace = ""
+        }
+        let inserted = leadingSpace + primary
+        document.insert(inserted)
+        machine.didInsertCharacter()
+
+        if !state.traits.isSecure {
+            let alternatives = Array(cased.dropFirst().prefix(2))
+            swipedWord = SwipedWordState(
+                insertedText: inserted,
+                leadingSpace: leadingSpace,
+                word: primary,
+                alternatives: alternatives,
+                contextAfter: after ?? ""
+            )
+        }
         refresh()
     }
 
@@ -366,7 +440,47 @@ final class TypingEngine {
         switch snapshot.target {
         case .partial(let partial): return acceptCompletion(suggestion, partial: partial)
         case .completed(let completed): return acceptCorrection(suggestion, for: completed)
+        case .swiped(let swiped): return acceptSwipedAlternative(suggestion, for: swiped)
         }
+    }
+
+    private func acceptSwipedAlternative(_ suggestion: TypingSuggestion, for swiped: SwipedWordState) -> Bool {
+        if suggestion.text == swiped.word {
+            swipedWord = nil
+            refresh()
+            return true
+        }
+        let before = document.contextBefore
+        let plan = TypingEditPlan(
+            deleteCount: swiped.word.count,
+            insertText: suggestion.text,
+            expectedSuffix: swiped.word,
+            undo: nil
+        )
+        guard (document.selectedText ?? "").isEmpty,
+              plan.isApplicable(toContextBefore: before),
+              (document.contextAfter ?? "") == swiped.contextAfter
+        else {
+            swipedWord = nil
+            refresh()
+            return false
+        }
+        pendingUndo = nil
+        completedWord = nil
+        resetTypedWord()
+        clearDoubleSpacePeriod()
+        apply(plan)
+        let remaining = ([swiped.word] + swiped.alternatives).filter { $0 != suggestion.text }
+        swipedWord = SwipedWordState(
+            insertedText: swiped.leadingSpace + suggestion.text,
+            leadingSpace: swiped.leadingSpace,
+            word: suggestion.text,
+            alternatives: Array(remaining.prefix(2)),
+            contextAfter: swiped.contextAfter
+        )
+        onCorrectionApplied?()
+        refresh()
+        return true
     }
 
     private func acceptCompletion(_ suggestion: TypingSuggestion, partial: String) -> Bool {
@@ -462,6 +576,24 @@ final class TypingEngine {
         ")", "]", "}", "\"", "'", "\u{201D}", "\u{2019}", "\u{00BB}"
     ]
 
+    private static let swipeSpaceAfterMarks: Set<Character> = [
+        ".", ",", "!", "?", ";", ":", ")", "]", "}", "\"", "\u{201D}", "\u{00BB}"
+    ]
+
+    private static func needsLeadingSpaceBeforeSwipe(after character: Character) -> Bool {
+        character.isLetter || character.isNumber || swipeSpaceAfterMarks.contains(character)
+    }
+
+    private func applyActiveCasing(to word: String) -> String {
+        if state.shift == .locked || state.traits.autocapitalization == .allCharacters {
+            return word.uppercased()
+        }
+        if state.shift == .once, let first = word.first {
+            return first.uppercased() + word.dropFirst()
+        }
+        return word
+    }
+
     private static func isPeriodEligibleCharacter(_ character: Character) -> Bool {
         character.isLetter || character.isNumber || periodEligibleClosers.contains(character)
     }
@@ -512,6 +644,7 @@ final class TypingEngine {
             resetTypedWord()
             clearDoubleSpacePeriod()
             completedWord = nil
+            swipedWord = nil
             pendingUndo = nil
             return
         }
@@ -540,6 +673,10 @@ final class TypingEngine {
         }
         if canDoubleSpacePeriod, context.before?.hasSuffix(" ") != true {
             clearDoubleSpacePeriod()
+        }
+        if let swiped = swipedWord,
+           context.before?.hasSuffix(swiped.insertedText) != true || (context.after ?? "") != swiped.contextAfter {
+            swipedWord = nil
         }
         if let undo = pendingUndo, !isUndoLive(undo, before: context.before, after: context.after) {
             pendingUndo = nil
@@ -653,6 +790,7 @@ final class TypingEngine {
         let key = RefreshKey(
             before: host.before, after: host.after, page: state.page, traits: traits,
             shift: machine.state, pendingUndo: pendingUndo, completedWord: completedWord,
+            swipedWord: swipedWord,
             hasSelection: hasSelection, suggestionsSuspended: suggestionsSuspended,
             documentIdentifier: knownDocumentID,
             sourceGeneration: suggestionSource.sourceGeneration,
@@ -669,6 +807,15 @@ final class TypingEngine {
         if traits.allowsSuggestions, !suggestionsSuspended, let undo = pendingUndo {
             // Right after a correction there is no partial word; the strip offers the original, in quotes.
             suggestions = [TypingSuggestion(text: undo.originalWord, kind: .original)]
+        } else if traits.allowsSuggestions, !suggestionsSuspended,
+                  let swiped = swipedWord,
+                  !swiped.alternatives.isEmpty,
+                  host.before?.hasSuffix(swiped.insertedText) == true,
+                  (host.after ?? "") == swiped.contextAfter {
+            suggestions = ([swiped.word] + swiped.alternatives).prefix(3).enumerated().map { index, text in
+                TypingSuggestion(text: text, kind: index == 0 ? .completion : .correction)
+            }
+            snapshot = SuggestionSnapshot(target: .swiped(swiped), documentIdentifier: document.documentIdentifier)
         } else if traits.allowsSuggestions, !suggestionsSuspended {
             let word = TypingWordExtractor.word(before: host.before, after: host.after)
             if case .partial(let partial) = word {
@@ -730,6 +877,7 @@ final class TypingEngine {
             suggestionSource.documentDidChange()
             pendingUndo = nil
             completedWord = nil
+            swipedWord = nil
             resetTypedWord()
             clearDoubleSpacePeriod()
             lastAutocapKey = nil

@@ -17,7 +17,7 @@ enum TypingKeyPlaneGeometry {
         point: CGPoint,
         in size: CGSize,
         rows: [[TypingKey]],
-        faceInsetX: CGFloat = 3,
+        faceInsetX: CGFloat = 2.5,
         faceInsetY: CGFloat = CGFloat(TypingMetrics.rowSpacing) / 2
     ) -> Hit? {
         guard !rows.isEmpty, size.width > 0, size.height > 0 else { return nil }
@@ -53,7 +53,14 @@ enum TypingKeyPlaneGeometry {
         }
 
         let key = row[matchedIndex]
-        let faceRect = matchedCell.insetBy(dx: faceInsetX, dy: faceInsetY)
+        let leadingInset: CGFloat = matchedIndex == 0 ? 0 : faceInsetX
+        let trailingInset: CGFloat = matchedIndex == row.count - 1 ? 0 : faceInsetX
+        let faceRect = CGRect(
+            x: matchedCell.minX + leadingInset,
+            y: matchedCell.minY + faceInsetY,
+            width: max(0, matchedCell.width - leadingInset - trailingInset),
+            height: max(0, matchedCell.height - 2 * faceInsetY)
+        )
         return Hit(row: rowIndex, index: matchedIndex, key: key, cellRect: matchedCell, faceRect: faceRect)
     }
 
