@@ -122,6 +122,9 @@ final class TypingEngine {
     private var pendingUndo: TypingReplacementUndo?
     /// The text after the cursor when the correction was made; the undo is only valid while it still matches.
     private var undoContextAfter = ""
+    /// The letters currently being typed in the active word (for live spatial hit-target bias).
+    var currentTypedWord: String { typedWord }
+
     /// The letters typed through `type` since the last boundary. A finished word is only reported when it is
     /// exactly this, so text Muesli inserted (a dictation), text pasted, a word the cursor was merely placed
     /// after, and a keystroke the proxy has not shown yet are never corrected.

@@ -203,7 +203,16 @@ final class KeyboardTypingModel {
 
     func perform(_ action: TypingKeyAction, at touch: TypingTouchPoint? = nil) {
         switch action {
-        case .character(let text): engine.type(text, at: touch)
+        case .character(let text):
+            // Sync letter case to live shift state so two-thumb rollover right after Shift/autocap
+            // never inherits stale uppercase `rows` before SwiftUI's next frame runs `updateUIView`.
+            let normalized: String
+            if touch != nil, engine.state.page == .letters, text.count == 1, text.first?.isLetter == true {
+                normalized = engine.state.isUppercase ? text.uppercased() : text.lowercased()
+            } else {
+                normalized = text
+            }
+            engine.type(normalized, at: touch)
         case .space: engine.tapSpace()
         case .returnKey: engine.tapReturn()
         case .backspace: engine.tapBackspace()
@@ -229,11 +238,23 @@ final class KeyboardTypingModel {
         engine.accept(suggestion)
     }
 
-    func performSwipe(_ points: [TypingSwipePoint]) {
+    /// Live dynamic invisible hit-target resolution combining personalized thumb offsets + prefix bias.
+    func resolveSpatialLetter(at touch: TypingTouchPoint, staticLetter: Character) -> Character {
+        spatialModel.resolveLetter(
+            at: touch,
+            staticLetter: staticLetter,
+            partialPrefix: engine.currentTypedWord
+        )
+    }
+
+    /// Returns true if a swipe word was decoded and inserted; false lets the touch plane fall back to a tap.
+    @discardableResult
+    func performSwipe(_ points: [TypingSwipePoint]) -> Bool {
         let candidates = swipeDecoder.decode(points: points, limit: 3)
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else { return false }
         MuesliHaptics.play(.suggestion)
         engine.insertSwipedWord(candidates)
+        return true
     }
 
     func setSuggestionsSuspended(_ suspended: Bool) {

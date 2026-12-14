@@ -206,11 +206,19 @@ enum MuesliHaptics {
     }
 
     private static func playCoreHaptic(_ feedback: KeyFeedback) -> Bool {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return false }
-        if !engineRunning || hapticEngine == nil {
-            ensureCoreHapticsReady()
+        guard engineRunning, hapticEngine != nil else {
+            // Never stall touchesBegan creating/starting CHHapticEngine synchronously; fire the instant
+            // already-warm UIKit fallback now and re-warm CoreHaptics asynchronously off the touch turn.
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastEngineFailureAt >= engineRetryCooldown,
+               CHHapticEngine.capabilitiesForHardware().supportsHaptics {
+                lastEngineFailureAt = now
+                Task { @MainActor in
+                    ensureCoreHapticsReady()
+                }
+            }
+            return false
         }
-        guard engineRunning else { return false }
         let player: CHHapticPatternPlayer? = switch feedback {
         case .tap: tapPlayer
         case .space: spacePlayer

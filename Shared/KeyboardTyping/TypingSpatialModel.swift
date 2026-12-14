@@ -60,6 +60,47 @@ final class TypingSpatialModel {
     private static let keyBlendFullCount = 12.0
     private static let clusterBlendFullCount = 16.0
     private static let saveBatchInterval = 8
+    private static let deadCenterRadius = 0.28
+    private static let spatialCandidateRadius = 0.96
+    private static let maxPrefixPull = 0.16
+
+    /// Lazy prefix -> next-letter probability map (prefixes of length 1...4) built once from the uncensored
+    /// frequency lexicon so border grazes invisibly snap toward likely next letters right at touch-down.
+    private static let nextLetterProbabilities: [String: [Character: Double]] = {
+        var counts: [String: [Character: Double]] = [:]
+        var allWords: [(String, Double)] = []
+        allWords.reserveCapacity(TypingSwipeLexicon.words.count + TypingUncensoredLexicon.uncensoredExtras.count)
+        for (rank, word) in TypingSwipeLexicon.words.enumerated() {
+            let weight = 1.0 / log2(Double(rank) + 3.0)
+            allWords.append((word.lowercased(), weight))
+        }
+        for (offset, word) in TypingUncensoredLexicon.uncensoredExtras.enumerated() {
+            let weight = offset < 55 ? 0.18 : 0.08
+            allWords.append((word.lowercased(), weight))
+        }
+        for (word, weight) in allWords where word.count >= 2 {
+            let chars = Array(word)
+            let maxPrefix = min(4, chars.count - 1)
+            for len in 1...maxPrefix {
+                let prefix = String(chars[0..<len])
+                let next = chars[len]
+                guard next.isLetter else { continue }
+                counts[prefix, default: [:]][next, default: 0] += weight
+            }
+        }
+        var probs: [String: [Character: Double]] = [:]
+        probs.reserveCapacity(counts.count)
+        for (prefix, map) in counts {
+            let total = map.values.reduce(0, +)
+            guard total > 0 else { continue }
+            var normalized: [Character: Double] = [:]
+            for (ch, val) in map {
+                normalized[ch] = val / total
+            }
+            probs[prefix] = normalized
+        }
+        return probs
+    }()
 
     private(set) var profile: TypingSpatialProfile
     private let store: TypingSpatialProfileStoring?
@@ -109,6 +150,52 @@ final class TypingSpatialModel {
             x: base.x + Self.clamp(dx),
             y: base.y + Self.clamp(dy)
         )
+    }
+
+    /// Live dynamic invisible hit-target resolution: combines your personalized 2D thumb centers with gentle
+    /// prefix-driven target expansion in border zones, while strictly honoring dead-center taps.
+    func resolveLetter(
+        at touch: TypingTouchPoint,
+        staticLetter: Character,
+        partialPrefix: String
+    ) -> Character {
+        let staticLower = Character(staticLetter.lowercased())
+        guard let staticCenter = effectiveCenter(for: staticLower) else { return staticLower }
+        let dStatic = hypot(touch.x - staticCenter.x, touch.y - staticCenter.y)
+        // A dead-center tap on the user's personalized target is always intentional.
+        if dStatic <= Self.deadCenterRadius { return staticLower }
+
+        let lowerPrefix = partialPrefix.lowercased()
+        let nextProbs: [Character: Double]?
+        if !lowerPrefix.isEmpty, lowerPrefix.count <= 4, lowerPrefix.allSatisfy(\.isLetter) {
+            nextProbs = Self.nextLetterProbabilities[lowerPrefix]
+        } else if lowerPrefix.count > 4, lowerPrefix.allSatisfy(\.isLetter) {
+            nextProbs = Self.nextLetterProbabilities[String(lowerPrefix.prefix(4))]
+        } else {
+            nextProbs = nil
+        }
+
+        // Only evaluate staticLetter and its immediate physical neighborhood.
+        var bestLetter = staticLower
+        var bestScore = dStatic - prefixPull(for: staticLower, probs: nextProbs)
+
+        for candidate in TypingKeyAdjacency.neighbours(of: staticLower) {
+            guard let center = effectiveCenter(for: candidate) else { continue }
+            let d = hypot(touch.x - center.x, touch.y - center.y)
+            guard d <= Self.spatialCandidateRadius else { continue }
+            let score = d - prefixPull(for: candidate, probs: nextProbs)
+            if score < bestScore {
+                bestScore = score
+                bestLetter = candidate
+            }
+        }
+        return bestLetter
+    }
+
+    private func prefixPull(for letter: Character, probs: [Character: Double]?) -> Double {
+        guard let p = probs?[letter], p > 0 else { return 0 }
+        // Gentle non-linear pull: high-probability next letters expand their invisible border by up to 0.16 key-widths.
+        return Self.maxPrefixPull * sqrt(min(1.0, p * 2.2))
     }
 
     /// Continuous substitution cost using the actual 2D landing point vs the candidate's personalized key center.

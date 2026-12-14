@@ -269,4 +269,45 @@ final class TypingAdaptiveAutocorrectTests: XCTestCase {
         ))
         XCTAssertNil(unknownSingle, "Unknown technical words must never be falsely split")
     }
+
+    // MARK: 5. Live Dynamic Invisible Hit Targets
+
+    func testLiveSpatialHitTargetBiasesBorderGrazesWithoutOverridingDeadCenterTaps() {
+        let spatial = TypingSpatialModel()
+        let eCenter = TypingSpatialModel.canonicalCenters["e"]!
+        let rCenter = TypingSpatialModel.canonicalCenters["r"]!
+        let jCenter = TypingSpatialModel.canonicalCenters["j"]!
+        let kCenter = TypingSpatialModel.canonicalCenters["k"]!
+
+        // Border graze slightly on the 'r' side of the e/r boundary after "th" -> snaps live to 'e'.
+        let erBorderOnRSide = TypingTouchPoint(x: (eCenter.x + rCenter.x) * 0.5 + 0.04, y: eCenter.y)
+        XCTAssertEqual(spatial.resolveLetter(at: erBorderOnRSide, staticLetter: "r", partialPrefix: "th"), "e")
+
+        // Dead-center tap on 'r' after "th" stays 'r' (for "three" / "through").
+        XCTAssertEqual(spatial.resolveLetter(at: rCenter, staticLetter: "r", partialPrefix: "th"), "r")
+
+        // Border graze slightly on the 'j' side of the j/k boundary after "fuc" -> snaps live to 'k'.
+        let jkBorderOnJSide = TypingTouchPoint(x: (jCenter.x + kCenter.x) * 0.5 - 0.04, y: jCenter.y)
+        XCTAssertEqual(spatial.resolveLetter(at: jkBorderOnJSide, staticLetter: "j", partialPrefix: "fuc"), "k")
+    }
+
+    func testLiveSpatialHitTargetUsesAdaptedPersonalThumbOffsets() {
+        let spatial = TypingSpatialModel()
+        let baseD = TypingSpatialModel.canonicalCenters["d"]!
+        let baseF = TypingSpatialModel.canonicalCenters["f"]!
+        // User consistently lands +0.30 right of 'd' and 'f'.
+        for _ in 0..<20 {
+            spatial.recordWordTouches(
+                word: "df",
+                touches: [
+                    TypingTouchPoint(x: baseD.x + 0.30, y: baseD.y),
+                    TypingTouchPoint(x: baseF.x + 0.30, y: baseF.y),
+                ]
+            )
+        }
+        // A tap slightly past the static d/f midpoint (static hit = 'f') is actually closer to the user's
+        // personalized 'd' center (+0.30) than their personalized 'f' center (+0.30) -> resolves to 'd'!
+        let driftedDTap = TypingTouchPoint(x: baseD.x + 0.55, y: baseD.y)
+        XCTAssertEqual(spatial.resolveLetter(at: driftedDTap, staticLetter: "f", partialPrefix: ""), "d")
+    }
 }

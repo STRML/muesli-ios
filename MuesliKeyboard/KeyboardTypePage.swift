@@ -225,6 +225,9 @@ private struct KeyboardKeyGridSection: View {
             KeyboardTouchPlaneOverlay(
                 rows: rows,
                 isSwipeEnabled: grid.page == .letters,
+                resolveLetter: { touch, staticLetter in
+                    typing.resolveSpatialLetter(at: touch, staticLetter: staticLetter)
+                },
                 onAction: { action, touch in typing.perform(action, at: touch) },
                 onSwipe: { points in typing.performSwipe(points) }
             )

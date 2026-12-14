@@ -64,6 +64,33 @@ enum TypingKeyPlaneGeometry {
         return Hit(row: rowIndex, index: matchedIndex, key: key, cellRect: matchedCell, faceRect: faceRect)
     }
 
+    /// Looks up the exact `Hit` for a letter key on the letter rows (preserving active case in `rows`).
+    static func hit(
+        forLetter letter: Character,
+        in size: CGSize,
+        rows: [[TypingKey]],
+        faceInsetX: CGFloat = 2.5,
+        faceInsetY: CGFloat = CGFloat(TypingMetrics.rowSpacing) / 2
+    ) -> Hit? {
+        let needle = letter.lowercased()
+        for (rowIndex, row) in rows.prefix(3).enumerated() {
+            for (index, key) in row.enumerated() {
+                guard case .character(let text) = key.action, text.lowercased() == needle else { continue }
+                let cell = cellRect(row: rowIndex, index: index, in: size, rows: rows)
+                let leadingInset: CGFloat = index == 0 ? 0 : faceInsetX
+                let trailingInset: CGFloat = index == row.count - 1 ? 0 : faceInsetX
+                let faceRect = CGRect(
+                    x: cell.minX + leadingInset,
+                    y: cell.minY + faceInsetY,
+                    width: max(0, cell.width - leadingInset - trailingInset),
+                    height: max(0, cell.height - 2 * faceInsetY)
+                )
+                return Hit(row: rowIndex, index: index, key: key, cellRect: cell, faceRect: faceRect)
+            }
+        }
+        return nil
+    }
+
     static func cellRect(row rowIndex: Int, index keyIndex: Int, in size: CGSize, rows: [[TypingKey]]) -> CGRect {
         guard rows.indices.contains(rowIndex), rows[rowIndex].indices.contains(keyIndex) else { return .zero }
         let row = rows[rowIndex]

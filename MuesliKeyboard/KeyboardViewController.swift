@@ -29,9 +29,18 @@ final class KeyboardViewController: UIInputViewController {
         let layout: KeyboardLayout
     }
 
+    /// Defer iOS bottom/side system edge gestures so fast taps on Q/A/Z/P/L/123/Space/Return never stall or drop.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        [.bottom, .left, .right]
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         MuesliHaptics.attach(to: view)
+        view.isMultipleTouchEnabled = true
+        view.isExclusiveTouch = false
+        inputView?.isMultipleTouchEnabled = true
+        inputView?.isExclusiveTouch = false
 
         // The Record key is this keyboard's dictation. UIKit documents that setting this disables the system
         // dictation key under the keyboard, which when started here runs against ours and leaves both stuck.
@@ -101,6 +110,8 @@ final class KeyboardViewController: UIInputViewController {
         hostingController.safeAreaRegions = []
         hostingController.view.backgroundColor = .clear
         hostingController.view.isOpaque = false
+        hostingController.view.isMultipleTouchEnabled = true
+        hostingController.view.isExclusiveTouch = false
         self.hostingController = hostingController
 
         addChild(hostingController)

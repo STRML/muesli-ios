@@ -148,8 +148,8 @@ final class TypingLayoutTests: XCTestCase {
         let sum = TypingMetrics.topInset + TypingMetrics.stripHeight + TypingMetrics.stripGap
             + rows * TypingMetrics.keyHeight + (rows - 1) * TypingMetrics.rowSpacing + TypingMetrics.bottomInset
         XCTAssertEqual(TypingMetrics.preferredHeight, sum)
-        XCTAssertEqual(TypingMetrics.stripHeight, 40)
-        XCTAssertEqual(TypingMetrics.preferredHeight, 262)
+        XCTAssertEqual(TypingMetrics.stripHeight, 44)
+        XCTAssertEqual(TypingMetrics.preferredHeight, 282)
     }
 }
 
