@@ -298,7 +298,8 @@ struct NotepadView: View {
             if !isActivelyRecording {
                 ModelReadinessView(state: coordinator.modelPreparation,
                                    modelName: coordinator.selectedTranscriptionModel.shortName,
-                                   retry: coordinator.prepareModel)
+                                   retry: coordinator.prepareModel,
+                                   cancel: coordinator.cancelModelDownload)
             }
             if isActivelyRecording {
                 HStack {

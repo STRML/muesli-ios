@@ -324,14 +324,23 @@ final class TypingEngine {
             return
         }
         pendingUndo = nil
+        let isSecure = state.traits.isSecure
+        let hasSelection = !(document.selectedText ?? "").isEmpty
+        let beforeSpace = isSecure ? nil : document.contextBefore
+        let afterSpace = isSecure ? nil : document.contextAfter
         rememberCompletedWord(boundary: " ")
-        completeWord(boundary: .space)
-        let eligibleForPeriod = !state.traits.isSecure
+        let appliedInsert = completeWord(
+            boundary: .space,
+            hasSelection: hasSelection,
+            before: beforeSpace,
+            after: afterSpace
+        )
+        let eligibleForPeriod = !isSecure
             && state.traits.variant == .standard
             && !suggestionsSuspended
-            && (document.selectedText ?? "").isEmpty
+            && !hasSelection
             && Self.characterAllowsDoubleSpacePeriod(
-                before: document.contextBefore,
+                before: appliedInsert.flatMap { $0.isEmpty ? nil : $0 } ?? beforeSpace,
                 fallbackWord: typedWord
             )
         resetTypedWord()
@@ -739,16 +748,22 @@ final class TypingEngine {
     }
 
     /// Reports the word that ends at the cursor, and applies the handler's replacement if it is still valid.
-    private func completeWord(boundary: TypingBoundary) {
-        guard let completionHandler, state.traits.allowsSuggestions, !suggestionsSuspended,
-              (document.selectedText ?? "").isEmpty
-        else { return }
-        let before = document.contextBefore
-        let after = document.contextAfter
+    @discardableResult
+    private func completeWord(
+        boundary: TypingBoundary,
+        hasSelection: Bool? = nil,
+        before providedBefore: String?? = nil,
+        after providedAfter: String?? = nil
+    ) -> String? {
+        let selectionActive = hasSelection ?? !(document.selectedText ?? "").isEmpty
+        guard let completionHandler, state.traits.allowsSuggestions, !suggestionsSuspended, !selectionActive
+        else { return nil }
+        let before = providedBefore ?? document.contextBefore
+        let after = providedAfter ?? document.contextAfter
         // Only a word typed here, and seen by the proxy exactly as typed.
         guard case .partial(let word) = TypingWordExtractor.word(before: before, after: after), word == TypingWordExtractor.withoutLeadingJoiners(typedWord) else {
             noteProxyMismatch(boundary: boundary)
-            return
+            return nil
         }
         let event = TypingWordCompletedEvent(
             word: word,
@@ -759,11 +774,12 @@ final class TypingEngine {
         )
         guard let plan = completionHandler.wordCompleted(event),
               plan.isApplicable(toContextBefore: document.contextBefore)
-        else { return }
+        else { return nil }
         undoContextAfter = after ?? ""
         apply(plan)
         pendingUndo = plan.undo
         if plan.undo != nil { onCorrectionApplied?() }
+        return plan.insertText
     }
 
     /// A word was typed here and the proxy does not end with it, so autocorrect cannot act. Nothing typed

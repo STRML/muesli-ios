@@ -228,7 +228,8 @@ struct MeetingsView: View {
                     meetingTemplatePicker
                     ModelReadinessView(state: coordinator.modelPreparation,
                                        modelName: coordinator.selectedTranscriptionModel.shortName,
-                                       retry: coordinator.prepareModel)
+                                       retry: coordinator.prepareModel,
+                                       cancel: coordinator.cancelModelDownload)
 
                     Button {
                         if let sessionID = coordinator.startMeetingRecording(title: meetingTitle) {

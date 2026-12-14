@@ -130,16 +130,16 @@ enum TypingLayout {
 
     private static func bottomRow(page: TypingPage, traits: TypingTraits, showsGlobe: Bool) -> [TypingKey] {
         let toggle: TypingKey = page == .letters
-            ? TypingKey(id: "to-numbers", action: .switchPage(.numbers), label: "123", weight: 1.3)
-            : TypingKey(id: "to-letters", action: .switchPage(.letters), label: "ABC", weight: 1.3)
+            ? TypingKey(id: "to-numbers", action: .switchPage(.numbers), label: "123", weight: 1.15)
+            : TypingKey(id: "to-letters", action: .switchPage(.letters), label: "ABC", weight: 1.15)
         var row = [toggle]
-        if showsGlobe { row.append(TypingKey(id: "globe", action: .globe, label: "globe", weight: 1)) }
-        row.append(TypingKey(id: "record", action: .record, label: "record", weight: 1.1))
+        if showsGlobe { row.append(TypingKey(id: "globe", action: .globe, label: "globe", weight: 0.9)) }
+        row.append(TypingKey(id: "record", action: .record, label: "record", weight: 0.95))
 
         let extras = traits.variant == .email || traits.variant == .url ? ["@", "."] : []
         let returnKey = TypingKey(
             id: "return", action: .returnKey, label: traits.returnKey.title,
-            weight: 1.9, isProminent: traits.returnKey.isProminent
+            weight: 1.85, isProminent: traits.returnKey.isProminent
         )
         let extraKeys = extras.map {
             TypingKey(id: "extra-\($0)", action: .character($0), label: $0, weight: 0.8, isSpecial: true)

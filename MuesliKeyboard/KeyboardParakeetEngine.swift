@@ -20,6 +20,7 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
     /// The first compile after an install or app update can take ~20 s;
     /// warm loads from Core ML's cache are much faster.
     private static let loadWaitLimit: Duration = .seconds(60)
+    private static let compiledStampKey = "keyboard.parakeet.compiledModelStamp"
 
     private enum State {
         case idle
@@ -64,6 +65,30 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
               !KeyboardSpeechModel.isUnsupported(manifest),
               !KeyboardSpeechModel.keepsEndingTheKeyboard(manifest: manifest) else { return false }
         return true
+    }
+
+    /// True when the selected shared model has not yet completed its one-time CoreML/ANE compile & warmup
+    /// for this app build and OS version. Running that compile once on first keyboard appearance avoids a
+    /// ~20 s stall on the user's first dictation while keeping all later pure-typing opens at zero CoreML cost.
+    var needsFirstTimeCompile: Bool {
+        guard !canTranscribe else { return false }
+        let limit = Self.measureMemoryLimit()
+        if !hasRecordedMemoryLimit {
+            hasRecordedMemoryLimit = true
+            KeyboardSpeechModel.recordMemoryLimit(limit)
+        }
+        guard KeyboardSpeechModel.canHoldModel(memoryLimit: limit),
+              Self.availableMemory() >= KeyboardSpeechModel.requiredAvailableBytes else { return false }
+        let selected = (try? SharedStore().keyboardModelCatalog())?.selectedRawValue
+        guard let manifest = KeyboardSpeechModel.readManifest(for: selected),
+              KeyboardSpeechModel.modelDirectory(for: manifest.modelID) != nil,
+              !KeyboardSpeechModel.isUnsupported(manifest),
+              !KeyboardSpeechModel.keepsEndingTheKeyboard(manifest: manifest) else { return false }
+        return UserDefaults.standard.string(forKey: Self.compiledStampKey) != Self.compiledStamp(for: manifest)
+    }
+
+    private static func compiledStamp(for manifest: KeyboardSpeechModel.Manifest) -> String {
+        "\(manifest.modelID)#\(manifest.sourceFingerprint)#\(ReadinessBuildStamp.current.loadKey)"
     }
 
     private var manifest: KeyboardSpeechModel.Manifest? {
@@ -157,6 +182,7 @@ final class KeyboardParakeetEngine: InKeyboardModelTranscribing {
                     return
                 }
                 self.state = .ready(runner, manifest)
+                UserDefaults.standard.set(Self.compiledStamp(for: manifest), forKey: Self.compiledStampKey)
                 self.onReady?()
                 KeyboardSpeechModel.endLoad(manifest)
                 KeyboardDiagnosticsLog.record("parakeet.ready", [
@@ -318,15 +344,15 @@ private enum Runner: Sendable {
             )
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
-            if version == .phonon {
-                // As in the app: Phonon is ready only after a first inference.
-                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-                _ = try await manager.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state)
-            }
+            // Warm the CoreML/ANE execution plan with a 1 s silent pass before reporting ready, so the
+            // user's first real dictation does not absorb lazy first-inference compilation latency.
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            _ = try await manager.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state)
             return .tdt(manager)
         case .unified:
             let manager = UnifiedAsrManager(configuration: configuration, encoderPrecision: .int8)
             try await manager.loadModels(from: directory)
+            _ = try? await manager.transcribeWithTimings([Float](repeating: 0, count: 16_000))
             return .unified(manager)
         case .nemotron:
             let manager = StreamingNemotronMultilingualAsrManager(configuration: configuration)
@@ -359,7 +385,7 @@ private enum Runner: Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty { texts.append(text) }
             }
-            return texts.joined(separator: " ")
+            return TranscriptChunkJoiner.join(texts)
         case .unified(let manager):
             return try await manager.transcribeWithTimings(samples).text
         case .nemotron(let manager):
@@ -441,7 +467,7 @@ actor KeyboardWhisper {
     func transcribe(_ samples: [Float]) async throws -> String {
         guard let kit else { throw CancellationError() }
         let results: [TranscriptionResult] = try await kit.transcribe(audioArray: samples)
-        return results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return TranscriptChunkJoiner.join(results.map(\.text))
     }
 
     func unload() async {

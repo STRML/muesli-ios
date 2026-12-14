@@ -1,46 +1,26 @@
-import SwiftUI
 import UIKit
 
-/// Transparent UIKit multi-touch surface over the 4 typing key rows.
+/// Transparent UIKit multi-touch surface hosted directly on `KeyboardViewController.view` as a sibling above
+/// `UIHostingController.view` (zero SwiftUI `_UIHostingView` gesture-graph interception or `PlatformViewHost`
+/// hit-test clipping).
 ///
-/// Bypasses SwiftUI's per-key `DragGesture` overhead for:
-/// - Sub-millisecond touch-down haptics (`touchesBegan`),
-/// - Native two-thumb rollover (landing thumb 2 immediately commits thumb 1's key),
-/// - Instantaneous keycap press highlight + native iOS floating letter pop-up callout with zero SwiftUI diffing,
-/// - Smooth finger-slide tracking across character keys and immediate touch-down Shift / page / delete response.
+/// Provides:
+/// - Sub-millisecond touch-down haptics (`touchesBegan`) and instant touch-down Space/Shift/Backspace/page keys,
+/// - Chronological two-thumb rollover (landing thumb 2 immediately commits thumb 1's key),
+/// - Ballistic-tap lock to touch-down coordinates with deliberate slide hysteresis,
+/// - Zero-lag live `rowsProvider` reads so rapid shift/page transitions never see a stale SwiftUI frame,
+/// - Native floating letter pop-up callout and 120 Hz glide swipe trail with zero SwiftUI diffing.
 ///
-/// Touches on `.globe` and `.record` pass straight through `hitTest(_:with:)` to their SwiftUI/UIKit controls.
-struct KeyboardTouchPlaneOverlay: UIViewRepresentable {
-    let rows: [[TypingKey]]
-    let isSwipeEnabled: Bool
-    let resolveLetter: @MainActor (TypingTouchPoint, Character) -> Character
-    let onAction: @MainActor (TypingKeyAction, TypingTouchPoint?) -> Void
-    let onSwipe: @MainActor ([TypingSwipePoint]) -> Bool
-
-    func makeUIView(context: Context) -> KeyboardTouchPlaneView {
-        let view = KeyboardTouchPlaneView()
-        view.rows = rows
-        view.isSwipeEnabled = isSwipeEnabled
-        view.resolveLetter = resolveLetter
-        view.onAction = onAction
-        view.onSwipe = onSwipe
-        return view
-    }
-
-    func updateUIView(_ uiView: KeyboardTouchPlaneView, context: Context) {
-        uiView.rows = rows
-        uiView.isSwipeEnabled = isSwipeEnabled
-        uiView.resolveLetter = resolveLetter
-        uiView.onAction = onAction
-        uiView.onSwipe = onSwipe
-    }
-}
-
+/// Touches on the top strip, `.globe`, `.record`, or while on the Dictate surface pass straight through
+/// `hitTest(_:with:)` to `hostingController.view` underneath.
 @MainActor
 final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     /// Opts into Apple's native system key-click audio when the user's Keyboard Sound setting & ringer are on.
     var enableInputClicksWhenVisible: Bool { true }
 
+    var isActiveProvider: (@MainActor () -> Bool)?
+    var rowsProvider: (@MainActor () -> [[TypingKey]])?
+    var isSwipeEnabledProvider: (@MainActor () -> Bool)?
     var rows: [[TypingKey]] = []
     var isSwipeEnabled = true
     var resolveLetter: (@MainActor (TypingTouchPoint, Character) -> Character)?
@@ -54,6 +34,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         var lastPoint: CGPoint
         let beganAt: TimeInterval
         var hasCommitted: Bool
+        var hasSlidToNewKey: Bool
         var isCancelled: Bool
         let isLockedToKey: Bool
         var isSwiping: Bool
@@ -71,10 +52,15 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     private var backspaceRepeatTimer: Timer?
     private let swipeTrailView = SwipeTrailView()
 
-    /// Generous slop on Space/Return/Shift/Backspace so fast roll-offs never cancel Space or modifiers.
+    /// Generous slop on Return/Shift/Backspace/Space so fast roll-offs never cancel locked keys.
     private static let lockedSlop: CGFloat = 84
-    private static let characterCancelMarginX: CGFloat = 28
-    private static let characterCancelMarginY: CGFloat = 44
+    /// Only dragging far above the top key row (past the suggestion strip) cancels a letter tap; horizontal or
+    /// downward overshoot clamps to the edge key like native iOS instead of silently dropping the tap.
+    private static let characterCancelAboveTop: CGFloat = 85
+    /// Fast ballistic taps (< 95 ms, < 26 pt) stay locked to their touch-down key so thumb lift-off micro-rolls
+    /// never overwrite the intended letter (`e` -> `r`) or poison the spatial model.
+    private static let slideSwitchMinimumDuration: TimeInterval = 0.095
+    private static let slideSwitchMinimumDisplacement: CGFloat = 26
     /// Swipe requires clear intentional glide (net displacement + total travel + minimum dwell + no active
     /// two-thumb rollover burst) so fast ballistic taps are never hijacked as failed swipes.
     private static let swipeActivationNetDisplacement: CGFloat = 52
@@ -82,7 +68,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     private static let swipeMinimumDuration: TimeInterval = 0.065
     private static let swipeRolloverCooldown: TimeInterval = 0.16
     private static let swipeSampleSpacing: CGFloat = 4
-    private static let edgeHitInsets = UIEdgeInsets(top: -2, left: -14, bottom: -18, right: -14)
+    private static let edgeHitInsets = UIEdgeInsets(top: -2, left: -16, bottom: -24, right: -16)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -120,15 +106,26 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         gestureRecognizer.view === self
     }
 
+    private func currentRows() -> [[TypingKey]] {
+        rowsProvider?() ?? rows
+    }
+
+    private var currentSwipeEnabled: Bool {
+        isSwipeEnabledProvider?() ?? isSwipeEnabled
+    }
+
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.inset(by: Self.edgeHitInsets).contains(point)
+        guard isActiveProvider?() ?? true else { return false }
+        return bounds.inset(by: Self.edgeHitInsets).contains(point)
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isUserInteractionEnabled, !isHidden, alpha > 0.01,
+              isActiveProvider?() ?? true,
               bounds.inset(by: Self.edgeHitInsets).contains(point)
         else { return nil }
-        guard let hit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: rows) else { return nil }
+        let activeRows = currentRows()
+        guard let hit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: activeRows) else { return nil }
         switch hit.key.action {
         case .globe, .record, .spacer:
             return nil
@@ -179,6 +176,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 lastPoint: point,
                 beganAt: touch.timestamp,
                 hasCommitted: immediate,
+                hasSlidToNewKey: false,
                 isCancelled: false,
                 isLockedToKey: locked,
                 isSwiping: false,
@@ -219,8 +217,11 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
 
             guard !active.hasCommitted else { continue }
 
+            let swipeAllowed = currentSwipeEnabled
+            let activeRows = currentRows()
+
             // Record glide trajectory for letter-page swipe typing.
-            if isSwipeEnabled, let lastPoint = active.rawPoints.last {
+            if swipeAllowed, let lastPoint = active.rawPoints.last {
                 let step = hypot(point.x - lastPoint.x, point.y - lastPoint.y)
                 if step >= Self.swipeSampleSpacing {
                     active.rawPoints.append(point)
@@ -228,15 +229,15 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 }
             }
 
-            let hit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: rows)
-            if isSwipeEnabled, let hit, case .character = hit.key.action, hit.row < 3 {
+            let hit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: activeRows)
+            if swipeAllowed, let hit, case .character = hit.key.action, hit.row < 3 {
                 active.visitedLetterIDs.insert(hit.key.id)
             }
 
             let netDisplacement = hypot(point.x - active.initialPoint.x, point.y - active.initialPoint.y)
             let dwell = touch.timestamp - active.beganAt
             let inRolloverBurst = (touch.timestamp - lastRolloverCommitAt) < Self.swipeRolloverCooldown
-            if isSwipeEnabled,
+            if swipeAllowed,
                !active.isSwiping,
                !inRolloverBurst,
                activeTouches.count == 1,
@@ -258,8 +259,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 continue
             }
 
-            let trackingBounds = bounds.insetBy(dx: -Self.characterCancelMarginX, dy: -Self.characterCancelMarginY)
-            guard trackingBounds.contains(point) else {
+            guard point.y >= -Self.characterCancelAboveTop else {
                 if !active.isCancelled {
                     active.isCancelled = true
                     active.highlightView.alpha = 0
@@ -275,11 +275,17 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 active.calloutView?.alpha = 1
             }
 
-            // Smooth finger-slide tracking across character keys (like native iOS).
+            // Smooth finger-slide tracking across character keys once deliberate slide/dwell begins; fast ballistic
+            // taps (< 95 ms and < 26 pt) stay locked to their touch-down key so lift-off roll never corrupts letters.
             active.lastPoint = point
-            if let hit,
+            let allowsSlideSwitch = active.hasSlidToNewKey
+                || dwell >= Self.slideSwitchMinimumDuration
+                || netDisplacement >= Self.slideSwitchMinimumDisplacement
+            if allowsSlideSwitch,
+               let hit,
                case .character = hit.key.action,
                hit.key.id != active.key.id {
+                active.hasSlidToNewKey = true
                 active.key = hit.key
                 active.faceRect = hit.faceRect
                 CATransaction.begin()
@@ -300,7 +306,10 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
+        let orderedTouches = touches.count > 1
+            ? touches.sorted { (activeTouches[ObjectIdentifier($0)]?.beganAt ?? $0.timestamp) < (activeTouches[ObjectIdentifier($1)]?.beganAt ?? $1.timestamp) }
+            : Array(touches)
+        for touch in orderedTouches {
             let id = ObjectIdentifier(touch)
             guard var active = activeTouches.removeValue(forKey: id) else { continue }
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
@@ -322,27 +331,30 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             }
             dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: !active.isCancelled)
             if !active.hasCommitted, !active.isCancelled {
-                let endPoint = touch.location(in: self)
-                let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: endPoint)
+                let commitPoint = active.hasSlidToNewKey ? active.lastPoint : active.initialPoint
+                let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: commitPoint)
                 onAction?(active.key.action, touchCoord)
             }
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
+        let orderedTouches = touches.count > 1
+            ? touches.sorted { (activeTouches[ObjectIdentifier($0)]?.beganAt ?? $0.timestamp) < (activeTouches[ObjectIdentifier($1)]?.beganAt ?? $1.timestamp) }
+            : Array(touches)
+        for touch in orderedTouches {
             let id = ObjectIdentifier(touch)
             guard let active = activeTouches.removeValue(forKey: id) else { continue }
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
             if active.isSwiping { swipeTrailView.clear() }
             dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: false)
-            // If iOS interrupts a clean, short tap on a letter or space key before touchesEnded, commit it
-            // instead of silently eating the user's keystroke.
+            // If iOS interrupts a clean, short tap before touchesEnded, commit it instead of silently eating it.
             let duration = touch.timestamp - active.beganAt
             let netDisp = hypot(active.lastPoint.x - active.initialPoint.x, active.lastPoint.y - active.initialPoint.y)
             if !active.hasCommitted, !active.isCancelled, !active.isSwiping,
-               isRolloverEligible(active.key.action), duration < 0.18, netDisp < 28 {
-                let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: active.lastPoint)
+               isRolloverEligible(active.key.action), duration < 0.35, netDisp < 48 {
+                let commitPoint = active.hasSlidToNewKey ? active.lastPoint : active.initialPoint
+                let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: commitPoint)
                 onAction?(active.key.action, touchCoord)
             }
         }
@@ -358,11 +370,12 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     // MARK: Rollover & Repeat
 
     private func resolvedHit(at point: CGPoint, applyLiveSpatialModel: Bool) -> TypingKeyPlaneGeometry.Hit? {
-        guard let staticHit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: rows) else {
+        let activeRows = currentRows()
+        guard let staticHit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: activeRows) else {
             return nil
         }
         guard applyLiveSpatialModel,
-              isSwipeEnabled,
+              currentSwipeEnabled,
               staticHit.row < 3,
               case .character(let text) = staticHit.key.action,
               text.count == 1,
@@ -376,27 +389,31 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         if resolvedLetter.lowercased() == staticLetter.lowercased() {
             return staticHit
         }
-        return TypingKeyPlaneGeometry.hit(forLetter: resolvedLetter, in: bounds.size, rows: rows) ?? staticHit
+        return TypingKeyPlaneGeometry.hit(forLetter: resolvedLetter, in: bounds.size, rows: activeRows) ?? staticHit
     }
 
     private func commitRolloverTouches(excluding incomingID: ObjectIdentifier, at timestamp: TimeInterval) {
-        for (id, var active) in activeTouches where id != incomingID {
-            guard !active.hasCommitted, !active.isCancelled, !active.isSwiping else { continue }
+        let ordered = activeTouches
+            .filter { $0.key != incomingID && !$0.value.hasCommitted && !$0.value.isCancelled && !$0.value.isSwiping }
+            .sorted { $0.value.beganAt < $1.value.beganAt }
+        for (id, var active) in ordered {
             guard isRolloverEligible(active.key.action) else { continue }
             active.hasCommitted = true
             activeTouches[id] = active
             lastRolloverCommitAt = timestamp
             active.highlightView.alpha = 0
             active.calloutView?.alpha = 0
-            let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: active.lastPoint)
+            let commitPoint = active.hasSlidToNewKey ? active.lastPoint : active.initialPoint
+            let touchCoord = normalizedLetterTouchPoint(for: active.key.action, at: commitPoint)
             onAction?(active.key.action, touchCoord)
         }
     }
 
     private func normalizedLetterTouchPoint(for action: TypingKeyAction, at point: CGPoint) -> TypingTouchPoint? {
         guard case .character(let text) = action, text.count == 1, text.first?.isLetter == true else { return nil }
-        guard bounds.width > 0, bounds.height > 0, !rows.isEmpty else { return nil }
-        let rowHeight = bounds.height / CGFloat(rows.count)
+        let activeRows = currentRows()
+        guard bounds.width > 0, bounds.height > 0, !activeRows.isEmpty else { return nil }
+        let rowHeight = bounds.height / CGFloat(activeRows.count)
         let letterGridHeight = rowHeight * 3
         guard letterGridHeight > 0 else { return nil }
         let nx = Double(min(max(point.x / bounds.width, 0), 1) * 10)
@@ -405,8 +422,9 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     }
 
     private func normalizeSwipePath(_ points: [CGPoint]) -> [TypingSwipePoint] {
-        guard bounds.width > 0, bounds.height > 0, !rows.isEmpty else { return [] }
-        let rowHeight = bounds.height / CGFloat(rows.count)
+        let activeRows = currentRows()
+        guard bounds.width > 0, bounds.height > 0, !activeRows.isEmpty else { return [] }
+        let rowHeight = bounds.height / CGFloat(activeRows.count)
         let letterGridHeight = rowHeight * 3
         guard letterGridHeight > 0 else { return [] }
         return points.map { p in
@@ -445,7 +463,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         backspaceRepeatTimer = nil
     }
 
-    private func resetAllTouches() {
+    func resetAllTouches() {
         stopBackspaceRepeat()
         swipeTrailView.clear()
         for active in activeTouches.values {
@@ -464,9 +482,11 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// Space, Shift, page switches, and Backspace cannot be swiped and never slide onto another key, so firing
+    /// immediately on touch-down guarantees they are never dropped by bottom-edge gesture cancellation or roll-offs.
     private func firesOnTouchDown(_ action: TypingKeyAction) -> Bool {
         switch action {
-        case .shift, .switchPage, .backspace: true
+        case .shift, .switchPage, .backspace, .space: true
         default: false
         }
     }
@@ -480,7 +500,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
 
     private func isRolloverEligible(_ action: TypingKeyAction) -> Bool {
         switch action {
-        case .character, .space: true
+        case .character, .space, .returnKey: true
         default: false
         }
     }

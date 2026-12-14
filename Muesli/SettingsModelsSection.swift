@@ -41,13 +41,15 @@ extension SettingsView {
                     ModelReadinessView(
                         state: coordinator.modelPreparation,
                         modelName: coordinator.selectedTranscriptionModel.shortName,
-                        retry: coordinator.prepareModel
+                        retry: coordinator.prepareModel,
+                        cancel: coordinator.cancelModelDownload
                     )
                     if coordinator.livePreviewDownloadOffer != .hidden {
                         Divider().overlay(MuesliTheme.surfaceBorder)
                         LivePreviewDownloadRow(
                             offer: coordinator.livePreviewDownloadOffer,
-                            onDownload: coordinator.downloadLivePreviewModel
+                            onDownload: coordinator.downloadLivePreviewModel,
+                            onCancel: coordinator.cancelLivePreviewDownload
                         )
                     }
                     Divider().overlay(MuesliTheme.surfaceBorder)
@@ -197,6 +199,7 @@ extension SettingsView {
 struct LivePreviewDownloadRow: View {
     let offer: LivePreviewDownloadOffer
     let onDownload: () -> Void
+    var onCancel: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: MuesliTheme.spacing12) {
@@ -215,17 +218,28 @@ struct LivePreviewDownloadRow: View {
             }
             Spacer()
             if case .downloading(let progress) = offer {
-                if let progress {
-                    ProgressView(value: progress).frame(width: 56)
-                } else {
-                    ProgressView()
+                HStack(spacing: MuesliTheme.spacing8) {
+                    if let progress {
+                        ProgressView(value: progress).frame(width: 56)
+                    } else {
+                        ProgressView()
+                    }
+                    if let onCancel {
+                        Button("Stop", action: onCancel)
+                            .font(MuesliTheme.captionMedium())
+                            .foregroundStyle(MuesliTheme.destructive)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(MuesliTheme.destructive.opacity(0.12))
+                            .clipShape(Capsule())
+                            .accessibilityIdentifier("settings.livePreviewCancelDownload")
+                    }
                 }
             }
         }
         .contentShape(Rectangle())
         .onTapGesture { if case .available = offer { onDownload() } }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.livePreviewDownload")
     }
 

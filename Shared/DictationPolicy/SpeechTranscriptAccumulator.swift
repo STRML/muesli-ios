@@ -21,10 +21,7 @@ struct SpeechTranscriptAccumulator: Equatable, Sendable {
     private var current = Utterance(text: "", start: nil)
 
     var text: String {
-        (committed + [current])
-            .map(\.text)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        TranscriptChunkJoiner.join((committed + [current]).map(\.text))
     }
 
     /// - Parameters:

@@ -255,6 +255,10 @@ final class DictationCoordinator {
             preparationTask?.cancel()
             modelPrewarmTask?.cancel()
             modelPrewarmTask = nil
+            if oldValue != .parakeetRealtimeEou120m || !isLivePreviewModelDownloading {
+                let previousModel = oldValue
+                Task { await ModelBackgroundDownloadService.shared.cancelDownload(for: previousModel) }
+            }
             modelPrewarmHistory.reset(modelID: oldValue.rawValue)
             modelPrewarmHistory.reset(modelID: selectedTranscriptionModel.rawValue)
             modelPreparation = ModelPreparationState(
@@ -4564,7 +4568,35 @@ final class DictationCoordinator {
     }
 
     func prepareModel() {
+        UserDefaults.standard.removeObject(
+            forKey: MuesliPreferences.manuallyRemovedTranscriptionModelKey
+        )
         prepareSelectedModel(reason: "retry")
+    }
+
+    func cancelModelDownload() {
+        guard modelPreparation.phase == .downloading else { return }
+        let model = selectedTranscriptionModel
+        modelPreparationTask?.cancel()
+        modelPreparationTask = nil
+        modelPrewarmTask?.cancel()
+        modelPrewarmTask = nil
+        UserDefaults.standard.set(
+            model.rawValue,
+            forKey: MuesliPreferences.manuallyRemovedTranscriptionModelKey
+        )
+        modelPreparation = ModelPreparationState(
+            phase: .idle,
+            progress: nil,
+            status: "Download stopped",
+            detail: "Tap Download to try again or choose another model."
+        )
+        Task { await ModelBackgroundDownloadService.shared.cancelDownload(for: model) }
+        AppTelemetry.signal(
+            "model_download_cancelled",
+            parameters: ["engine": model.engineIdentifier]
+        )
+        publishKeyboardModelCatalog()
     }
 
     func selectTranscriptionModel(_ model: LocalTranscriptionModel) {
@@ -5742,6 +5774,16 @@ final class DictationCoordinator {
         isLivePreviewModelDownloading = false
         livePreviewDownloadProgress = nil
         publishKeyboardModelCatalog()
+    }
+
+    func cancelLivePreviewDownload() {
+        guard isLivePreviewModelDownloading else { return }
+        finishLivePreviewDownload()
+        Task { await ModelBackgroundDownloadService.shared.cancelDownload(for: .parakeetRealtimeEou120m) }
+        AppTelemetry.signal(
+            "live_preview_download_cancelled",
+            parameters: ["engine": LocalTranscriptionModel.parakeetRealtimeEou120m.engineIdentifier]
+        )
     }
 
     private func updateRealtimeDictationPartial(_ partial: String, token: Int) {

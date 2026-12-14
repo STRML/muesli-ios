@@ -14,7 +14,12 @@ struct AudioImportView: View {
                         downloadedModels: coordinator.downloadedTranscriptionModels, showsHeader: false, compact: true,
                         preparation: coordinator.modelPreparation, onSelect: coordinator.selectTranscriptionModel)
                         .disabled(coordinator.isImportingAudio || coordinator.isRecording || coordinator.isMeetingTranscribing || coordinator.hasMeetingRecordingInProgress)
-                    ModelReadinessView(state: coordinator.modelPreparation, modelName: coordinator.selectedTranscriptionModel.shortName, retry: coordinator.prepareModel)
+                    ModelReadinessView(
+                        state: coordinator.modelPreparation,
+                        modelName: coordinator.selectedTranscriptionModel.shortName,
+                        retry: coordinator.prepareModel,
+                        cancel: coordinator.cancelModelDownload
+                    )
                 }
                 ForEach(coordinator.pendingAudioImports) { item in
                     VStack(alignment: .leading, spacing: 12) {

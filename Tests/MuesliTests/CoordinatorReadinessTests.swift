@@ -116,4 +116,32 @@ final class CoordinatorReadinessTests: XCTestCase {
         XCTAssertEqual(try store.keyboardHandoffState().requestID, id)
         XCTAssertEqual(try store.keyboardHandoffState().phase, .startRequested)
     }
+
+    func testCancelModelDownloadStopsActiveDownloadAndSuppressesAutoRestart() {
+        let removedKey = MuesliPreferences.manuallyRemovedTranscriptionModelKey
+        let previousRemoved = UserDefaults.standard.string(forKey: removedKey)
+        defer {
+            if let previousRemoved {
+                UserDefaults.standard.set(previousRemoved, forKey: removedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: removedKey)
+            }
+        }
+        let coordinator = DictationCoordinator(store: store)
+        coordinator.modelPreparation = ModelPreparationState(
+            phase: .downloading,
+            progress: 0.35,
+            status: "Downloading",
+            detail: "35%"
+        )
+
+        coordinator.cancelModelDownload()
+
+        XCTAssertEqual(coordinator.modelPreparation.phase, .idle)
+        XCTAssertEqual(coordinator.modelPreparation.status, "Download stopped")
+        XCTAssertEqual(
+            UserDefaults.standard.string(forKey: removedKey),
+            coordinator.selectedTranscriptionModel.rawValue
+        )
+    }
 }

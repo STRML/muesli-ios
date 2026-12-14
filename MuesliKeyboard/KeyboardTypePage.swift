@@ -221,20 +221,9 @@ private struct KeyboardKeyGridSection: View {
                 .frame(height: rowHeight)
             }
         }
-        .overlay {
-            KeyboardTouchPlaneOverlay(
-                rows: rows,
-                isSwipeEnabled: grid.page == .letters,
-                resolveLetter: { touch, staticLetter in
-                    typing.resolveSpatialLetter(at: touch, staticLetter: staticLetter)
-                },
-                onAction: { action, touch in typing.perform(action, at: touch) },
-                onSwipe: { points in typing.performSwipe(points) }
-            )
-            .accessibilityHidden(true)
-        }
         // Each row is a full row plus a gap tall so no tap lands between keys; the first and last overhang the
-        // strip gap and bottom inset by half a gap.
+        // strip gap and bottom inset by half a gap. Touch handling lives in `KeyboardTouchPlaneView` as a direct
+        // UIKit sibling above `UIHostingController.view` in `KeyboardViewController`.
         .frame(height: CGFloat(TypingMetrics.rowCount) * CGFloat(TypingMetrics.keyHeight)
                + CGFloat(TypingMetrics.rowCount - 1) * CGFloat(TypingMetrics.rowSpacing))
     }

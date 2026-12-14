@@ -106,6 +106,7 @@ struct KeyboardDictationStatusView: View {
 
     private var activeCaption: String {
         if controller.dictationPhase == .transcribing {
+            if controller.isPreparingInKeyboardModel { return controller.statusText }
             if controller.activeRewrite != nil { return "Applying your edit" }
             // The words are already in the field: only the final pass is left.
             return controller.isLiveTypingToField ? "Refining…" : "Writing your text"

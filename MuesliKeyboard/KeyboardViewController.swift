@@ -5,6 +5,7 @@ final class KeyboardViewController: UIInputViewController {
     private let controller = KeyboardController(surfaceDefaults: .standard)
     private var inKeyboardDictation: InKeyboardDictationSession?
     private var hostingController: UIHostingController<KeyboardRootView>?
+    private let touchPlaneView = KeyboardTouchPlaneView()
     private let launchSnapshotView = UIImageView()
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var hasEnteredAppearance = false
@@ -125,6 +126,8 @@ final class KeyboardViewController: UIInputViewController {
         ])
         hostingController.didMove(toParent: self)
 
+        configureTouchPlane()
+
         launchSnapshotView.translatesAutoresizingMaskIntoConstraints = false
         launchSnapshotView.backgroundColor = .clear
         launchSnapshotView.contentMode = .scaleToFill
@@ -155,8 +158,11 @@ final class KeyboardViewController: UIInputViewController {
         parakeet.onReady = { [weak self] in
             self?.controller.refreshInKeyboardAvailability()
         }
+        if parakeet.needsFirstTimeCompile {
+            parakeet.prepareIfPossible()
+        }
         controller.onTranscriptionModelChanged = {
-            if KeyboardParakeetEngine.shared.canTranscribe {
+            if KeyboardParakeetEngine.shared.canTranscribe || KeyboardParakeetEngine.shared.needsFirstTimeCompile {
                 KeyboardParakeetEngine.shared.prepareIfPossible()
             }
         }
@@ -273,6 +279,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        touchPlaneView.resetAllTouches()
         MuesliHaptics.suspend()
         controller.typing.flushAdaptiveState()
         appearanceGuard.endAppearance()
@@ -291,6 +298,53 @@ final class KeyboardViewController: UIInputViewController {
 }
 
 private extension KeyboardViewController {
+    /// Installs `KeyboardTouchPlaneView` directly on `view` above `hostingController.view`, bypassing SwiftUI's
+    /// `_UIHostingView` gesture graph and `PlatformViewHost` hit-test clipping so fast two-thumb typing and
+    /// edge/bottom Spacebar taps are never dropped.
+    func configureTouchPlane() {
+        touchPlaneView.translatesAutoresizingMaskIntoConstraints = false
+        touchPlaneView.isAccessibilityElement = false
+        touchPlaneView.accessibilityElementsHidden = true
+        touchPlaneView.isActiveProvider = { [weak self] in
+            self?.controller.surface == .type
+        }
+        touchPlaneView.rowsProvider = { [weak self] in
+            guard let self else { return [] }
+            let grid = self.controller.typing.keyGridState
+            return TypingLayout.rows(
+                page: grid.page,
+                uppercase: grid.isUppercase,
+                traits: TypingTraits(
+                    autocapitalization: grid.autocapitalization,
+                    returnKey: grid.returnKey,
+                    variant: grid.variant
+                ),
+                showsGlobe: self.controller.typing.showsGlobe
+            )
+        }
+        touchPlaneView.isSwipeEnabledProvider = { [weak self] in
+            self?.controller.typing.keyGridState.page == .letters
+        }
+        touchPlaneView.resolveLetter = { [weak self] touch, staticLetter in
+            self?.controller.typing.resolveSpatialLetter(at: touch, staticLetter: staticLetter) ?? staticLetter
+        }
+        touchPlaneView.onAction = { [weak self] action, touch in
+            self?.controller.typing.perform(action, at: touch)
+        }
+        touchPlaneView.onSwipe = { [weak self] points in
+            self?.controller.typing.performSwipe(points) ?? false
+        }
+        view.addSubview(touchPlaneView)
+        let rowHeight = CGFloat(TypingMetrics.keyHeight + TypingMetrics.rowSpacing)
+        let bottomOffset = CGFloat(TypingMetrics.bottomInset) - CGFloat(TypingMetrics.rowSpacing) / 2
+        NSLayoutConstraint.activate([
+            touchPlaneView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            touchPlaneView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            touchPlaneView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomOffset),
+            touchPlaneView.heightAnchor.constraint(equalToConstant: CGFloat(TypingMetrics.rowCount) * rowHeight)
+        ])
+    }
+
     /// The mic iOS draws under the keyboard cannot be hidden, and tapping it while Muesli records leaves both
     /// dictations stuck. When the system takes the input mode over, Muesli's dictation ends first.
     func observeSystemDictation() {
@@ -319,6 +373,7 @@ private extension KeyboardViewController {
         case .unspecified: .unspecified
         }
         hostingController?.overrideUserInterfaceStyle = style
+        touchPlaneView.overrideUserInterfaceStyle = style
         refreshSystemGlobeNeed()
     }
 

@@ -281,9 +281,10 @@ struct KeyboardRootView: View {
     private var busyTitle: String {
         switch controller.dictationPhase {
         case .transcribing:
-            controller.activeRewrite != nil ? "Rewriting…" : "Writing…"
+            if controller.isPreparingInKeyboardModel { return "Preparing…" }
+            return controller.activeRewrite != nil ? "Rewriting…" : "Writing…"
         default:
-            "Starting…"
+            return "Starting…"
         }
     }
 

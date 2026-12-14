@@ -599,9 +599,24 @@ struct OnboardingView: View {
 
                 modelBackgroundHint
 
-                if coordinator.modelPreparation.phase == .failed {
+                if coordinator.modelPreparation.phase == .downloading {
                     Button {
-                        coordinator.prepareModelForOnboarding()
+                        coordinator.cancelModelDownload()
+                    } label: {
+                        Label("Stop Download", systemImage: "stop.circle")
+                            .font(MuesliTheme.callout())
+                            .foregroundStyle(MuesliTheme.destructive)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(MuesliTheme.destructive.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                            .contentShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("onboarding.cancelDownload")
+                } else if coordinator.modelPreparation.phase == .failed || coordinator.modelPreparation.phase == .idle {
+                    Button {
+                        coordinator.prepareModel()
                     } label: {
                         Label(modelActionTitle, systemImage: modelActionIcon)
                             .font(MuesliTheme.headline())

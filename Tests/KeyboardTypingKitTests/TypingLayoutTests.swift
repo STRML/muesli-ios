@@ -151,6 +151,18 @@ final class TypingLayoutTests: XCTestCase {
         XCTAssertEqual(TypingMetrics.stripHeight, 44)
         XCTAssertEqual(TypingMetrics.preferredHeight, 282)
     }
+
+    func testSpacebarHasGenerousWidthAndLeftReach() throws {
+        let withGlobe = rows(globe: true)[3]
+        let spaceWithGlobe = try XCTUnwrap(withGlobe.first { $0.action == .space })
+        XCTAssertGreaterThanOrEqual(spaceWithGlobe.weight, 5.1)
+        let leftOfSpace = withGlobe.prefix(while: { $0.action != .space }).map(\.weight).reduce(0, +)
+        XCTAssertLessThanOrEqual(leftOfSpace / TypingLayout.rowWeight, 0.305)
+
+        let withoutGlobe = rows(globe: false)[3]
+        let spaceWithoutGlobe = try XCTUnwrap(withoutGlobe.first { $0.action == .space })
+        XCTAssertGreaterThanOrEqual(spaceWithoutGlobe.weight, 6.0)
+    }
 }
 
 /// Matrix rows P1-P7: which page, strip content and record behaviour the controller state resolves to.

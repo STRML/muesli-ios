@@ -221,6 +221,46 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Cancels an active download (including manifest discovery and queued background URLSession tasks)
+    /// and deletes partial staging files + journal so the download never silently resumes.
+    func cancelDownload(for model: LocalTranscriptionModel? = nil) async {
+        await recoveryTask?.value
+        let cancelledAttemptID: UUID? = stateQueue.sync {
+            if discoveryID != nil, model == nil || discoveryModel == model {
+                discoveryID = nil
+                discoveryModel = nil
+            }
+            guard let tx = transaction,
+                  model == nil || tx.model == model,
+                  tx.phase != .installing else { return nil }
+            let attemptID = tx.id
+            let oldModel = tx.model
+            transaction = nil
+            running = [:]
+            taskBytes = [:]
+            rateTracker = ModelDownloadRateTracker()
+            if let oldModel, let oldSpec = ModelDownloadSpec(model: oldModel) {
+                try? tx.removeStagingDirectories(at: oldSpec.repoRoot)
+            }
+            try? persist()
+            return attemptID
+        }
+        let tasks = await session.allTasks
+        for task in tasks {
+            if let model {
+                let metadata = task.taskDescription.flatMap(ModelDownloadFile.init(taskDescription:))
+                if metadata?.model == model || (cancelledAttemptID != nil && metadata?.attemptID == cancelledAttemptID) {
+                    task.cancel()
+                }
+            } else {
+                task.cancel()
+            }
+        }
+        stateQueue.sync {
+            finishSystemEventsIfNeeded()
+        }
+    }
+
     private func checkStorage(_ manifest: ModelDownloadManifest, spec: ModelDownloadSpec,
                               verifiedFiles: Set<String> = []) throws {
         let budget = try ModelDownloadStorageBudget(manifest: manifest, verifiedFiles: verifiedFiles)

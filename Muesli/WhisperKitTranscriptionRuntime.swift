@@ -101,10 +101,7 @@ actor WhisperKitTranscriptionRuntime {
         let results = try await whisperKit.transcribe(audioPath: audioURL.path, decodeOptions: options)
         try Task.checkCancellation()
         return Transcription(
-            text: results
-                .map(\.text)
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines),
+            text: TranscriptChunkJoiner.join(results.map(\.text)),
             language: results.first?.language ?? "en",
             // Without timestamp tokens a segment's times are the window's, not the speech's.
             segments: options.withoutTimestamps ? [] : results.flatMap(\.segments).map {

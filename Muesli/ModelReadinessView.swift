@@ -6,6 +6,7 @@ struct ModelReadinessView: View {
     let modelName: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let retry: (() -> Void)?
+    var cancel: (() -> Void)? = nil
 
     var body: some View {
         if !state.isReady {
@@ -24,9 +25,25 @@ struct ModelReadinessView: View {
                     if state.phase == .downloading, let progress = state.progress {
                         Text(progress, format: .percent.precision(.fractionLength(0)))
                             .font(MuesliTheme.captionMedium())
+                            .monospacedDigit()
+                    }
+                    if state.phase == .downloading, let cancel {
+                        Button("Stop", action: cancel)
+                            .font(MuesliTheme.captionMedium())
+                            .foregroundStyle(MuesliTheme.destructive)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(MuesliTheme.destructive.opacity(0.12))
+                            .clipShape(Capsule())
+                            .accessibilityIdentifier("model.cancelDownload")
                     }
                     if state.phase == .failed, let retry {
                         Button("Retry", action: retry).font(MuesliTheme.captionMedium())
+                    }
+                    if state.phase == .idle, let retry {
+                        Button("Download", action: retry)
+                            .font(MuesliTheme.captionMedium())
+                            .accessibilityIdentifier("model.resumeDownload")
                     }
                 }
                 if state.phase == .downloading, let progress = state.progress {
@@ -59,7 +76,7 @@ struct ModelReadinessView: View {
                         }
                     }
                 }
-                if state.phase == .failed {
+                if state.phase == .failed || (state.phase == .idle && !state.detail.isEmpty) {
                     Text(state.detail).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                 }
             }
@@ -75,7 +92,7 @@ struct ModelReadinessView: View {
         case .preparing: "Loading \(modelName)…"
         case .downloading: "Downloading \(modelName)…"
         case .failed: "Model setup needs attention"
-        case .idle: "Choose a model to record"
+        case .idle: state.status.isEmpty ? "Choose a model to record" : state.status
         case .ready: "Ready"
         }
     }

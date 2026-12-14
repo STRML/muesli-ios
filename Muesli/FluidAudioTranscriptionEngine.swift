@@ -462,6 +462,7 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
         configuration.computeUnits = .cpuAndNeuralEngine
         let manager = UnifiedAsrManager(configuration: configuration, encoderPrecision: .int8)
         try await manager.loadModels(from: directory)
+        _ = try? await manager.transcribeWithTimings([Float](repeating: 0, count: 16_000))
         try Task.checkCancellation()
         guard generation == modelGeneration else { throw CancellationError() }
         unifiedManager = manager
@@ -578,11 +579,10 @@ actor FluidAudioTranscriptionEngine: TranscriptionEngine {
             loadHeartbeat?.cancel()
         }
         try await manager.loadModels(models)
-        // Match macOS's readiness contract: complete the first inference before recording.
-        if model == .phonon25 {
-            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            _ = try await manager.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state)
-        }
+        // Complete the first CoreML/ANE inference before reporting ready so the user's first dictation never
+        // stalls on lazy ANE plan compilation.
+        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        _ = try await manager.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state)
         try Task.checkCancellation()
         guard generation == modelGeneration else { throw CancellationError() }
         self.manager = manager

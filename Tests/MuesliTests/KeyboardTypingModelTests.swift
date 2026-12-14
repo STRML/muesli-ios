@@ -358,4 +358,29 @@ final class KeyboardTypingModelTests: XCTestCase {
         typeKeys("Hey is just gets stuck ")
         XCTAssertEqual(controller.typing.state.suggestions, [])
     }
+
+    func testTouchPlaneCapturesBottomMarginBelowSpaceAndPassesThroughDictateSurface() {
+        let rowHeight = CGFloat(TypingMetrics.keyHeight + TypingMetrics.rowSpacing)
+        let plane = KeyboardTouchPlaneView(frame: CGRect(x: 0, y: 0, width: 393, height: 4 * rowHeight))
+        var active = true
+        plane.isActiveProvider = { active }
+        plane.rowsProvider = {
+            TypingLayout.rows(page: .letters, uppercase: false, traits: TypingTraits(), showsGlobe: true)
+        }
+
+        // Bottom margin slightly below Spacebar still hits the touch plane (direct UIKit sibling, no SwiftUI clip).
+        let belowSpace = CGPoint(x: 200, y: plane.bounds.height + 12)
+        XCTAssertTrue(plane.point(inside: belowSpace, with: nil))
+        XCTAssertTrue(plane.hitTest(belowSpace, with: nil) === plane)
+
+        // Globe and Record keys pass straight through to SwiftUI/UIKit controls underneath.
+        let globePoint = CGPoint(x: 393 * 0.16, y: plane.bounds.height - 20)
+        XCTAssertNil(plane.hitTest(globePoint, with: nil))
+        let recordPoint = CGPoint(x: 393 * 0.25, y: plane.bounds.height - 20)
+        XCTAssertNil(plane.hitTest(recordPoint, with: nil))
+
+        // On the Dictate surface, the touch plane passes every hit through.
+        active = false
+        XCTAssertNil(plane.hitTest(CGPoint(x: 200, y: plane.bounds.height - 20), with: nil))
+    }
 }

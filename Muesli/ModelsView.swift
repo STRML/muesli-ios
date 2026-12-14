@@ -22,7 +22,8 @@ struct ModelsView: View {
                             )
                             ModelReadinessView(state: coordinator.modelPreparation,
                                 modelName: coordinator.selectedTranscriptionModel.shortName,
-                                retry: coordinator.prepareModel)
+                                retry: coordinator.prepareModel,
+                                cancel: coordinator.cancelModelDownload)
                         }
                         .padding(MuesliTheme.spacing16)
                     }
