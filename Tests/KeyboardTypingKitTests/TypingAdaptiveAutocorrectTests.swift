@@ -310,4 +310,40 @@ final class TypingAdaptiveAutocorrectTests: XCTestCase {
         let driftedDTap = TypingTouchPoint(x: baseD.x + 0.55, y: baseD.y)
         XCTAssertEqual(spatial.resolveLetter(at: driftedDTap, staticLetter: "f", partialPrefix: ""), "d")
     }
+
+    // MARK: 6. High-Frequency 3-Letter Neighbor Typos
+
+    func testThreeLetterNeighborTyposFixTbeAndProtectTechAbbreviations() {
+        let checker = FakeSpellChecker()
+        checker.misspelled = ["tbe", "tge", "ypu", "npm", "sre", "npt", "gpw"]
+        checker.guessTable = [
+            "tbe": ["the"],
+            "tge": ["the"],
+            "ypu": ["you"],
+            "gpw": ["how"],
+            "npm": ["nap"],
+            "sre": ["are"],
+            "npt": ["not"],
+        ]
+        checker.listGuessesAsUsed()
+        let corrector = makeCorrector(checker: checker)
+
+        let tbePlan = corrector.wordCompleted(TypingWordCompletedEvent(
+            word: "tbe", boundary: .space, contextBefore: "in tbe", documentIdentifier: nil
+        ))
+        XCTAssertEqual(tbePlan?.insertText, "the")
+
+        let ypuPlan = corrector.wordCompleted(TypingWordCompletedEvent(
+            word: "ypu", boundary: .space, contextBefore: "for ypu", documentIdentifier: nil
+        ))
+        XCTAssertEqual(ypuPlan?.insertText, "you")
+
+        // Protected / ambiguous 3-letter technical abbreviations must stay untouched.
+        for kept in ["npm", "sre", "npt"] {
+            let plan = corrector.wordCompleted(TypingWordCompletedEvent(
+                word: kept, boundary: .space, contextBefore: "check \(kept)", documentIdentifier: nil
+            ))
+            XCTAssertNil(plan, "Expected '\(kept)' to remain uncorrected")
+        }
+    }
 }

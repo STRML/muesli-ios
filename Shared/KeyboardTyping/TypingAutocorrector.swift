@@ -347,15 +347,23 @@ final class TypingAutocorrector: TypingWordCompletionHandling {
         var scored: [TypingAutocorrectRule.Scored] = []
         scored.reserveCapacity(totalCandidateCount)
 
+        let hasSpatialTouches = spatialModel != nil && touches.count == lower.count && touches.contains(where: { $0 != nil })
+
         // Score checker candidates using the exact standard prior + spatial cost + context bonuses.
         let baseCosts = baseCandidates.map { editCost(to: $0.word) }
         for (candidate, cost) in zip(baseCandidates, baseCosts) {
             guard candidate.word != lower, abs(candidate.word.count - lower.count) <= 2, cost <= limit else { continue }
-            guard lower.count != 3 || (TypingAutocorrectRule.isAdjacentSwap(lower, candidate.word)
-                                       && candidate.usage.first.map({ $0 >= 0 }) == true)
-            else { continue }
+            let contextBonus = contextAdjustment(for: candidate.word)
+            if lower.count == 3 {
+                let isFrequentSwap = TypingAutocorrectRule.isAdjacentSwap(lower, candidate.word)
+                    && candidate.usage.first.map({ $0 >= 0 }) == true
+                let isContextualOrSpatialNeighbor = Self.isSingleNeighborSubstitution(lower, candidate.word)
+                    && candidate.usage.first == 0
+                    && (contextBonus > 0 || (hasSpatialTouches && cost <= 0.28))
+                guard isFrequentSwap || isContextualOrSpatialNeighbor else { continue }
+            }
             let basePrior = standardPrior(for: candidate)
-            let adjusted = max(0, cost + basePrior - contextAdjustment(for: candidate.word))
+            let adjusted = max(0, cost + basePrior - contextBonus)
             scored.append(TypingAutocorrectRule.Scored(word: candidate.word, cost: cost, score: adjusted))
         }
 
@@ -421,6 +429,18 @@ final class TypingAutocorrector: TypingWordCompletionHandling {
             return target
         }
         return nil
+    }
+
+    private static func isSingleNeighborSubstitution(_ typed: String, _ candidate: String) -> Bool {
+        let a = Array(typed), b = Array(candidate)
+        guard a.count == b.count else { return false }
+        var diffIndex: Int?
+        for i in a.indices where a[i] != b[i] {
+            if diffIndex != nil { return false }
+            diffIndex = i
+        }
+        guard let idx = diffIndex else { return false }
+        return TypingKeyAdjacency.areNeighbours(a[idx], b[idx])
     }
 
     private func standardPrior(for candidate: TypingCandidate) -> Double {

@@ -27,9 +27,22 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     var onAction: (@MainActor (TypingKeyAction, TypingTouchPoint?) -> Void)?
     var onSwipe: (@MainActor ([TypingSwipePoint]) -> Bool)?
 
+    private enum SlideModifierMode: Equatable {
+        case none
+        /// Touch began on `123` (from `.letters`) or `#+=` (from `.numbers`): sliding onto a character key and
+        /// releasing inserts it and snaps back to `returnTo`; holding while another thumb taps a character also
+        /// snaps back on release (matching Apple's native iOS keyboard).
+        case pageSpring(returnTo: TypingPage)
+        /// Touch began on `Shift`: sliding onto a letter key and releasing inserts the shifted letter.
+        case shiftSpring
+    }
+
     private struct ActiveTouch {
+        weak var touch: UITouch?
         var key: TypingKey
         var faceRect: CGRect
+        let originKey: TypingKey
+        let originFaceRect: CGRect
         let initialPoint: CGPoint
         var lastPoint: CGPoint
         let beganAt: TimeInterval
@@ -37,6 +50,9 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         var hasSlidToNewKey: Bool
         var isCancelled: Bool
         let isLockedToKey: Bool
+        var slideModifier: SlideModifierMode
+        var slidCharacterHit: TypingKeyPlaneGeometry.Hit?
+        var sawChordedCharacter: Bool
         var isSwiping: Bool
         var rawPoints: [CGPoint]
         var totalTravel: CGFloat
@@ -52,7 +68,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     private var backspaceRepeatTimer: Timer?
     private let swipeTrailView = SwipeTrailView()
 
-    /// Generous slop on Return/Shift/Backspace/Space so fast roll-offs never cancel locked keys.
+    /// Generous slop on Return/Backspace/Space so fast roll-offs never cancel locked keys.
     private static let lockedSlop: CGFloat = 84
     /// Only dragging far above the top key row (past the suggestion strip) cancels a letter tap; horizontal or
     /// downward overshoot clamps to the edge key like native iOS instead of silently dropping the tap.
@@ -63,12 +79,12 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     private static let slideSwitchMinimumDisplacement: CGFloat = 26
     /// Swipe requires clear intentional glide (net displacement + total travel + minimum dwell + no active
     /// two-thumb rollover burst) so fast ballistic taps are never hijacked as failed swipes.
-    private static let swipeActivationNetDisplacement: CGFloat = 52
-    private static let swipeActivationTravel: CGFloat = 58
-    private static let swipeMinimumDuration: TimeInterval = 0.065
+    private static let swipeActivationNetDisplacement: CGFloat = 62
+    private static let swipeActivationTravel: CGFloat = 68
+    private static let swipeMinimumDuration: TimeInterval = 0.085
     private static let swipeRolloverCooldown: TimeInterval = 0.16
     private static let swipeSampleSpacing: CGFloat = 4
-    private static let edgeHitInsets = UIEdgeInsets(top: -2, left: -16, bottom: -24, right: -16)
+    private static let edgeHitInsets = UIEdgeInsets(top: -6, left: -16, bottom: -24, right: -16)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -137,6 +153,7 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
     // MARK: Multi-Touch Handling
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        pruneStaleTouches()
         // Process simultaneous touches in exact chronological arrival order.
         let orderedTouches = touches.count > 1 ? touches.sorted { $0.timestamp < $1.timestamp } : Array(touches)
         for touch in orderedTouches {
@@ -150,10 +167,17 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             guard let hit = resolvedHit(at: point, applyLiveSpatialModel: true) else { continue }
             guard isHandledAction(hit.key.action) else { continue }
 
+            // If another thumb is currently holding `123` / `#+=` in spring mode and this thumb lands on a
+            // character key, remember it so releasing `123` snaps straight back to letters.
+            if case .character = hit.key.action {
+                markChordedCharacterOnActivePageSprings(excluding: id)
+            }
+
             MuesliHaptics.play(feedback(for: hit.key.action), at: point, playAudioClick: true)
 
             let immediate = firesOnTouchDown(hit.key.action)
-            let locked = isLockedKey(hit.key.action)
+            let slideMode = slideModifierMode(for: hit.key.action)
+            let locked = slideMode == .none && isLockedKey(hit.key.action)
 
             let highlight = makePressedKeycapView(frame: hit.faceRect, for: hit.key)
             addSubview(highlight)
@@ -170,8 +194,11 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             }
 
             activeTouches[id] = ActiveTouch(
+                touch: touch,
                 key: hit.key,
                 faceRect: hit.faceRect,
+                originKey: hit.key,
+                originFaceRect: hit.faceRect,
                 initialPoint: point,
                 lastPoint: point,
                 beganAt: touch.timestamp,
@@ -179,6 +206,9 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                 hasSlidToNewKey: false,
                 isCancelled: false,
                 isLockedToKey: locked,
+                slideModifier: slideMode,
+                slidCharacterHit: nil,
+                sawChordedCharacter: false,
                 isSwiping: false,
                 rawPoints: [point],
                 totalTravel: 0,
@@ -201,6 +231,12 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             guard var active = activeTouches[id] else { continue }
             let point = touch.location(in: self)
 
+            if active.slideModifier != .none {
+                handleSlideModifierMove(id: id, active: &active, point: point)
+                activeTouches[id] = active
+                continue
+            }
+
             if active.isLockedToKey {
                 let expanded = active.faceRect.insetBy(dx: -Self.lockedSlop, dy: -Self.lockedSlop)
                 if !expanded.contains(point) {
@@ -211,6 +247,10 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
                         if backspaceRepeatOwner == id { stopBackspaceRepeat() }
                         activeTouches[id] = active
                     }
+                } else if active.isCancelled {
+                    active.isCancelled = false
+                    active.highlightView.alpha = 1
+                    activeTouches[id] = active
                 }
                 continue
             }
@@ -313,6 +353,20 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             let id = ObjectIdentifier(touch)
             guard var active = activeTouches.removeValue(forKey: id) else { continue }
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
+            if active.slideModifier != .none {
+                dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: !active.isCancelled)
+                if let slid = active.slidCharacterHit, !active.isCancelled {
+                    let center = CGPoint(x: slid.faceRect.midX, y: slid.faceRect.midY)
+                    MuesliHaptics.play(.tap, at: center, playAudioClick: true)
+                    onAction?(slid.key.action, nil)
+                    if case .pageSpring(let returnPage) = active.slideModifier {
+                        onAction?(.switchPage(returnPage), nil)
+                    }
+                } else if case .pageSpring(let returnPage) = active.slideModifier, active.sawChordedCharacter {
+                    onAction?(.switchPage(returnPage), nil)
+                }
+                continue
+            }
             if active.isSwiping {
                 let endPoint = touch.location(in: self)
                 if let last = active.rawPoints.last, hypot(endPoint.x - last.x, endPoint.y - last.y) >= 2 {
@@ -346,6 +400,13 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
             let id = ObjectIdentifier(touch)
             guard let active = activeTouches.removeValue(forKey: id) else { continue }
             if backspaceRepeatOwner == id { stopBackspaceRepeat() }
+            if active.slideModifier != .none {
+                dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: false)
+                if case .pageSpring(let returnPage) = active.slideModifier, active.sawChordedCharacter {
+                    onAction?(.switchPage(returnPage), nil)
+                }
+                continue
+            }
             if active.isSwiping { swipeTrailView.clear() }
             dismissVisuals(highlight: active.highlightView, callout: active.calloutView, animated: false)
             // If iOS interrupts a clean, short tap before touchesEnded, commit it instead of silently eating it.
@@ -367,7 +428,119 @@ final class KeyboardTouchPlaneView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    // MARK: Rollover & Repeat
+    // MARK: Slide-From-123 / Shift & Rollover
+
+    private func slideModifierMode(for action: TypingKeyAction) -> SlideModifierMode {
+        switch action {
+        case .switchPage(.numbers):
+            return currentSwipeEnabled ? .pageSpring(returnTo: .letters) : .none
+        case .switchPage(.symbols):
+            return .pageSpring(returnTo: .letters)
+        case .shift:
+            return .shiftSpring
+        default:
+            return .none
+        }
+    }
+
+    private func markChordedCharacterOnActivePageSprings(excluding incomingID: ObjectIdentifier) {
+        for (id, var active) in activeTouches where id != incomingID {
+            if case .pageSpring = active.slideModifier {
+                active.sawChordedCharacter = true
+                activeTouches[id] = active
+            }
+        }
+    }
+
+    private func handleSlideModifierMove(id: ObjectIdentifier, active: inout ActiveTouch, point: CGPoint) {
+        active.lastPoint = point
+        guard point.y >= -Self.characterCancelAboveTop else {
+            active.isCancelled = true
+            active.slidCharacterHit = nil
+            active.highlightView.alpha = 0
+            active.calloutView?.alpha = 0
+            return
+        }
+        active.isCancelled = false
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let activeRows = currentRows()
+        guard let hit = TypingKeyPlaneGeometry.hitTest(point: point, in: bounds.size, rows: activeRows) else { return }
+
+        // Sliding from `123` across `#+=` on the numbers page springs into symbols so `123 -> #+= -> %` works in one stroke.
+        if case .pageSpring = active.slideModifier,
+           hit.key.action == .switchPage(.symbols),
+           active.originKey.action != .switchPage(.symbols) {
+            onAction?(.switchPage(.symbols), nil)
+            active.slidCharacterHit = nil
+            active.calloutView?.alpha = 0
+            active.highlightView.alpha = 1
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            active.highlightView.update(frame: hit.faceRect, label: hit.key.label, isDark: isDark)
+            CATransaction.commit()
+            return
+        }
+
+        if case .character = hit.key.action {
+            let changed = active.slidCharacterHit?.key.id != hit.key.id
+            active.slidCharacterHit = hit
+            active.highlightView.alpha = 1
+            if changed {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                active.highlightView.update(
+                    frame: hit.faceRect,
+                    label: hit.key.label,
+                    isDark: isDark
+                )
+                CATransaction.commit()
+                if let callout = active.calloutView {
+                    callout.alpha = 1
+                    callout.update(label: hit.key.label, isDark: isDark)
+                    callout.position(above: hit.faceRect, in: bounds)
+                } else {
+                    let popup = KeyCalloutView(label: hit.key.label, isDark: isDark)
+                    popup.position(above: hit.faceRect, in: bounds)
+                    addSubview(popup)
+                    active.calloutView = popup
+                }
+            } else {
+                active.calloutView?.alpha = 1
+            }
+            return
+        }
+
+        // Returned over the modifier key or another non-character key: clear the candidate character cleanly.
+        if active.slidCharacterHit != nil {
+            active.slidCharacterHit = nil
+            active.calloutView?.alpha = 0
+            active.highlightView.alpha = 1
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            active.highlightView.update(frame: active.originFaceRect, label: active.originKey.label, isDark: isDark)
+            CATransaction.commit()
+        }
+    }
+
+    private func pruneStaleTouches() {
+        var staleIDs: [ObjectIdentifier] = []
+        for (id, active) in activeTouches {
+            guard let touch = active.touch else {
+                staleIDs.append(id)
+                continue
+            }
+            if touch.phase == .ended || touch.phase == .cancelled {
+                staleIDs.append(id)
+            }
+        }
+        for id in staleIDs {
+            if let removed = activeTouches.removeValue(forKey: id) {
+                if backspaceRepeatOwner == id { stopBackspaceRepeat() }
+                removed.highlightView.removeFromSuperview()
+                removed.calloutView?.removeFromSuperview()
+            }
+        }
+    }
 
     private func resolvedHit(at point: CGPoint, applyLiveSpatialModel: Bool) -> TypingKeyPlaneGeometry.Hit? {
         let activeRows = currentRows()
