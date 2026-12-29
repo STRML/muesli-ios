@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// The immutable R2 manifest contract shared with the macOS app.
@@ -74,23 +75,42 @@ struct ModelDownloadManifest: Codable, Sendable {
         (48...57).contains(byte) || (97...102).contains(byte) || (65...70).contains(byte)
     }
 
+    /// Streams file bytes into `body` through a single reusable buffer via POSIX `read`
+    /// so hashing multi-gigabyte model weights never accumulates autoreleased `NSData` chunks.
+    static func streamFile(at url: URL, chunkSize: Int = 1_048_576, _ body: (UnsafeRawBufferPointer) -> Void) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkSize, alignment: MemoryLayout<UInt8>.alignment)
+        defer { buffer.deallocate() }
+        guard let base = buffer.baseAddress else { return }
+        while true {
+            let bytesRead = Darwin.read(fd, base, chunkSize)
+            if bytesRead > 0 {
+                body(UnsafeRawBufferPointer(start: base, count: bytesRead))
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
     static func validate(_ file: ModelDownloadFile, at url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true,
               Int64(values.fileSize ?? -1) == file.size else { throw ModelDownloadValidationError.sizeMismatch }
         if let expected = file.sha256 {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
             var hash = SHA256()
-            while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+            try streamFile(at: url) { hash.update(bufferPointer: $0) }
             let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
             guard actual == expected.lowercased() else { throw ModelDownloadValidationError.checksumMismatch }
         } else if let expected = file.gitSHA1 {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
             var hash = Insecure.SHA1()
             hash.update(data: Data("blob \(file.size)\0".utf8))
-            while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+            try streamFile(at: url) { hash.update(bufferPointer: $0) }
             let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
             guard actual == expected.lowercased() else { throw ModelDownloadValidationError.checksumMismatch }
         } else { throw ModelDownloadValidationError.invalidManifest }

@@ -167,11 +167,9 @@ enum CleanupModelFiles {
     }
 
     static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        try ModelDownloadManifest.streamFile(at: url, chunkSize: 4 << 20) { chunk in
+            hasher.update(bufferPointer: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -203,7 +201,7 @@ final class CleanupModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     }
 
     private let release = CleanupModelRelease.qwen08V15
-    private let queue = DispatchQueue(label: "com.phequals7.muesli.cleanup-model-download")
+    private let queue = DispatchQueue(label: "com.phequals7.muesli.cleanup-model-download", autoreleaseFrequency: .workItem)
     private var eventHandler: (@Sendable (Event) -> Void)?
     private var receivedBytes: [String: Int64] = [:]
     private var isCancelling = false

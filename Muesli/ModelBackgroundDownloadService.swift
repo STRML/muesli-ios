@@ -12,7 +12,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
     static let shared = ModelBackgroundDownloadService()
     private static let sessionIdentifier = "\(Bundle.main.bundleIdentifier ?? "com.samuelreed.muesli.ios").model-downloads"
     @MainActor weak var delegate: ModelBackgroundDownloadServiceDelegate?
-    private let stateQueue = DispatchQueue(label: "com.samuelreed.muesli.model-background-download")
+    private let stateQueue = DispatchQueue(label: "com.samuelreed.muesli.model-background-download", autoreleaseFrequency: .workItem)
     private var transaction: ModelDownloadTransaction?
     private var rateTracker = ModelDownloadRateTracker()
     private var discoveryID: UUID?
@@ -87,12 +87,13 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
                 if tx.phase == .needsFallback { beginFallback(); return }
                 guard transaction?.phase == .downloading else { return }
                 // A journal entry alone is not proof that the file survived a crash.
-                transaction?.completed = Set(tx.completed.filter { path in
+                let validatedCompleted = Set(tx.completed.filter { path in
                     guard let file = tx.manifest.files.first(where: { $0.localPath == path }) else { return false }
                     return (try? ModelDownloadManifest.validate(file, at: tx.stagingDirectory(for: spec.repoRoot).appendingPathComponent(path))) != nil
                 })
+                transaction?.completed = validatedCompleted
                 try persist()
-                try schedule()
+                try schedule(validatedStageFiles: validatedCompleted)
             } catch {
                 if tx.phase == .installing {
                     try? ModelDownloadTransaction.rollbackInstallation(staging: tx.stagingDirectory(for: spec.repoRoot), destination: spec.repoRoot)
@@ -272,15 +273,16 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
     /// Queue the complete manifest before suspension. Feeding a background
     /// session in tiny batches triggers iOS's relaunch rate limiter; connection
     /// scheduling belongs to URLSession (configured for two per host).
-    private func schedule() throws {
+    private func schedule(validatedStageFiles: Set<String> = []) throws {
         guard !isRestoring, let tx = transaction, tx.phase == .downloading,
               let model = tx.model, let spec = ModelDownloadSpec(model: model) else { return }
         if tx.completed.count == tx.manifest.files.count {
-            try installCompletedModel(tx, spec: spec)
+            try installCompletedModel(tx, spec: spec, validatedStageFiles: validatedStageFiles)
             return
         }
         try Self.ensureBackupExcludedParentIfNeeded(for: spec)
         let stage = tx.stagingDirectory(for: spec.repoRoot)
+        var validated = validatedStageFiles
         for file in tx.manifest.files where !tx.completed.contains(file.localPath) && running[file.localPath] == nil {
             let destination = stage.appendingPathComponent(file.localPath)
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -288,6 +290,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
             // Completed files from an interrupted callback can be reused after validation.
             if (try? ModelDownloadManifest.validate(file, at: destination)) != nil {
                 transaction?.completed.insert(file.localPath)
+                validated.insert(file.localPath)
                 continue
             }
             var request = URLRequest(url: file.remoteURL)
@@ -302,20 +305,26 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
         }
         try persist()
         if running.isEmpty, transaction?.completed.count == tx.manifest.files.count {
-            try installCompletedModel(transaction!, spec: spec)
+            try installCompletedModel(transaction!, spec: spec, validatedStageFiles: validated)
         }
         publishProgress()
     }
 
-    private func installCompletedModel(_ tx: ModelDownloadTransaction, spec: ModelDownloadSpec) throws {
+    private func installCompletedModel(
+        _ tx: ModelDownloadTransaction,
+        spec: ModelDownloadSpec,
+        validatedStageFiles: Set<String> = []
+    ) throws {
         try Self.ensureBackupExcludedParentIfNeeded(for: spec)
         let stage = tx.stagingDirectory(for: spec.repoRoot)
-        for file in tx.manifest.files { try ModelDownloadManifest.validate(file, at: stage.appendingPathComponent(file.localPath)) }
+        for file in tx.manifest.files where !validatedStageFiles.contains(file.localPath) {
+            try ModelDownloadManifest.validate(file, at: stage.appendingPathComponent(file.localPath))
+        }
         transaction?.phase = .installing
         do {
             try persist()
             try ModelDownloadTransaction.install(staging: stage, destination: spec.repoRoot)
-            try finishInstalledModel(tx, spec: spec)
+            try finishInstalledModel(tx, spec: spec, validateDestination: false)
         } catch {
             try? ModelDownloadTransaction.rollbackInstallation(staging: stage, destination: spec.repoRoot)
             transaction = tx
@@ -323,8 +332,14 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
         }
     }
 
-    private func finishInstalledModel(_ tx: ModelDownloadTransaction, spec: ModelDownloadSpec) throws {
-        for file in tx.manifest.files { try ModelDownloadManifest.validate(file, at: spec.destinationURL(for: file.localPath)) }
+    private func finishInstalledModel(
+        _ tx: ModelDownloadTransaction,
+        spec: ModelDownloadSpec,
+        validateDestination: Bool = true
+    ) throws {
+        if validateDestination {
+            for file in tx.manifest.files { try ModelDownloadManifest.validate(file, at: spec.destinationURL(for: file.localPath)) }
+        }
         try JSONEncoder().encode(tx.manifest).write(to: spec.repoRoot.appendingPathComponent(".muesli-verified-manifest.json"), options: .atomic)
         try Self.finalizeDownloadedModel(spec.model)
         transaction = nil
@@ -372,7 +387,7 @@ final class ModelBackgroundDownloadService: NSObject, @unchecked Sendable {
             running[file.localPath] = nil
             taskBytes[file.localPath] = nil
             try persist()
-            try schedule()
+            try schedule(validatedStageFiles: [file.localPath])
         }
     }
 

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import XCTest
 #if canImport(MuesliDev)
 @testable import MuesliDev
@@ -259,5 +260,93 @@ final class ModelDownloadManifestTests: XCTestCase {
         XCTAssertFalse(tx.accepts(callback))
         let restored = try JSONDecoder().decode(ModelDownloadTransaction.self, from: JSONEncoder().encode(tx))
         XCTAssertEqual(restored.manifest.files[0].sha256, digest)
+    }
+
+    private static func physicalFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    func testLargeFileValidationKeepsPhysicalFootprintBounded() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let url = directory.appendingPathComponent("model.safetensors")
+        let chunkBytes = 1_048_576
+        let chunkCount = 64 // 64 MB: small enough to run fast, large enough to clearly catch un-drained autorelease pools
+        let totalBytes = Int64(chunkBytes * chunkCount)
+
+        var expectedSHA256 = SHA256()
+        var expectedGitSHA1 = Insecure.SHA1()
+        expectedGitSHA1.update(data: Data("blob \(totalBytes)\0".utf8))
+
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let writeHandle = try FileHandle(forWritingTo: url)
+        let pattern = Data(repeating: 0x5A, count: chunkBytes)
+        for _ in 0..<chunkCount {
+            try writeHandle.write(contentsOf: pattern)
+            expectedSHA256.update(data: pattern)
+            expectedGitSHA1.update(data: pattern)
+        }
+        try writeHandle.close()
+
+        let sha256Hex = expectedSHA256.finalize().map { String(format: "%02x", $0) }.joined()
+        let gitSHA1Hex = expectedGitSHA1.finalize().map { String(format: "%02x", $0) }.joined()
+
+        let sha256File = ModelDownloadFile(
+            remotePath: "model.safetensors",
+            localPath: "model.safetensors",
+            remoteURL: URL(string: "https://huggingface.co/model.safetensors")!,
+            size: totalBytes,
+            sha256: sha256Hex
+        )
+        let gitSHA1File = ModelDownloadFile(
+            remotePath: "model.safetensors",
+            localPath: "model.safetensors",
+            remoteURL: URL(string: "https://huggingface.co/model.safetensors")!,
+            size: totalBytes,
+            gitSHA1: gitSHA1Hex
+        )
+
+        // Measure inside a single DispatchQueue.sync block (mirroring ModelBackgroundDownloadService.stateQueue)
+        // BEFORE any outer autorelease pool drains.
+        let queue = DispatchQueue(label: "test.model-download-footprint")
+        let maxAllowedGrowthBytes: Int64 = 24 * 1_048_576
+        try queue.sync {
+            let beforeValidateSHA256 = Int64(Self.physicalFootprintBytes())
+            try ModelDownloadManifest.validate(sha256File, at: url)
+            let afterValidateSHA256 = Int64(Self.physicalFootprintBytes())
+            XCTAssertLessThan(
+                afterValidateSHA256 - beforeValidateSHA256,
+                maxAllowedGrowthBytes,
+                "ModelDownloadManifest.validate(sha256) retained streaming read buffers in memory"
+            )
+
+            let beforeValidateGitSHA1 = Int64(Self.physicalFootprintBytes())
+            try ModelDownloadManifest.validate(gitSHA1File, at: url)
+            let afterValidateGitSHA1 = Int64(Self.physicalFootprintBytes())
+            XCTAssertLessThan(
+                afterValidateGitSHA1 - beforeValidateGitSHA1,
+                maxAllowedGrowthBytes,
+                "ModelDownloadManifest.validate(gitSHA1) retained streaming read buffers in memory"
+            )
+
+            let beforeCleanupSHA256 = Int64(Self.physicalFootprintBytes())
+            let cleanupDigest = try CleanupModelFiles.sha256(of: url)
+            let afterCleanupSHA256 = Int64(Self.physicalFootprintBytes())
+            XCTAssertEqual(cleanupDigest, sha256Hex)
+            XCTAssertLessThan(
+                afterCleanupSHA256 - beforeCleanupSHA256,
+                maxAllowedGrowthBytes,
+                "CleanupModelFiles.sha256 retained streaming read buffers in memory"
+            )
+        }
     }
 }
